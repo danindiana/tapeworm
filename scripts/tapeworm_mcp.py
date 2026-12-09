@@ -69,13 +69,29 @@ _SQL_LEX = re.compile(
     r"|(?P<block_comment>/\*[\s\S]*?\*/)"
 )
 
-# Defence-in-depth output scrubber for confidentiality (M2): catches legacy
+_SHORT_P_TOOLS = (
+    r"(?:mysql|mysqldump|mysqladmin|psql|mongo|mongosh|redis-cli|"
+    r"smbclient|7z|7za|7zr|zip|unzip|rdesktop|xfreerdp|curlftpfs|sshpass)"
+)
+_SHORT_P_TOOL_RE = re.compile(rf"(?:^|[;&|]\s*)(?:sudo\s+)?(?:/\S*/)?{_SHORT_P_TOOLS}\b")
+_SHORT_P_FLAG_RE = re.compile(r"(\s-p)(\s+[^\s'\";&|]+|[^\s'\";&|]+)")
+
+# Defence-in-depth output scrubber for confidentiality (M2, N5): catches legacy
 # unredacted credentials before cells are sent to an LLM client.
 _SCRUB_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # URL userinfo: scheme://user:pass@host
     (re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://[^/\s:@\"']+:)(?:[^/\s@\"']+)@"), r"\1<REDACTED>@"),
     # -u / --user user:pass
     (re.compile(r"((?:--user(?:info)?|-u)(?:=|\s+)['\"]?[^:\s\"']+:)[^'\"\s]+"), r"\1<REDACTED>"),
+    # Sensitive env vars (MYSQL_PWD, *_KEY, *_SECRET, *_TOKEN, *_PASSWORD)
+    (
+        re.compile(
+            r"\b([A-Za-z_][A-Za-z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|APIKEY|"
+            r"AUTH|BEARER|PRIVATE_KEY|ACCESS_KEY|SIGNING_KEY|CLIENT_SECRET|_PWD|_KEY)=)[^\s'\"&;|]+",
+            re.IGNORECASE,
+        ),
+        r"\1<REDACTED>",
+    ),
     # Sensitive HTTP headers (Authorization / Proxy-Authorization / X-Api-Key / Cookie)
     (
         re.compile(
@@ -102,8 +118,25 @@ _SCRUB_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 ]
 
 
+def _scrub_short_p_steps(s: str) -> str:
+    """Scrub `-p<val>` and `-p <val>` only in steps invoking password-accepting tools."""
+    parts = re.split(r"(\|\||&&|[|;])", s)
+    for i in range(0, len(parts), 2):
+        step = parts[i]
+        if _SHORT_P_TOOL_RE.search(step):
+            parts[i] = _SHORT_P_FLAG_RE.sub(
+                lambda m: (
+                    f"{m.group(1)} <REDACTED>"
+                    if m.group(2).startswith((" ", "\t"))
+                    else f"{m.group(1)}<REDACTED>"
+                ),
+                step,
+            )
+    return "".join(parts)
+
+
 def _scrub_cell(value: Any) -> str:
-    s = str(value)
+    s = _scrub_short_p_steps(str(value))
     for pattern, repl in _SCRUB_PATTERNS:
         s = pattern.sub(repl, s)
     return s

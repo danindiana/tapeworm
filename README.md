@@ -80,6 +80,8 @@ eval "$(tapeworm init --shell zsh)"
 eval "$(tapeworm init --shell bash)"
 ```
 
+> **Bash history note:** Full pipeline capture in bash reads `history 1`, which requires `set -o history` and a non-zero `HISTSIZE` (if either is disabled, the hook prints a startup warning to stderr). Repeated commands under Debian/Ubuntu's default `HISTCONTROL=ignoreboth` / `ignoredups` are automatically recovered; commands excluded by `HISTIGNORE` or leading-space `ignorespace` stay skipped.
+
 Start a new shell session. Recording begins immediately.
 
 ---
@@ -99,8 +101,8 @@ Start a new shell session. Recording begins immediately.
 | `pipes [-l N]` | Top pipeline patterns and pipe bigrams |
 | `graph [--dot] [--min-weight N] [--edge-type all\|pipe\|seq] [-l N]` | Tool transition graph |
 | `taint [--all] [-l N] [--since DURATION] [--today]` | Forward taint analysis: credential flow through pipelines |
-| `forget PATTERN [--dry-run]` | Securely delete matching rows (`secure_delete=ON` + `VACUUM`) |
-| `prune --before DURATION [--dry-run]` | Retention cleanup for old commands (`secure_delete=ON` + `VACUUM`) |
+| `forget PATTERN [--dry-run] [--yes] [--backup PATH]` | Delete matching rows (`--yes` required above 50 rows or 10% of history) |
+| `prune --before DURATION [--dry-run] [--backup PATH]` | Retention cleanup for old commands with compaction & WAL truncate |
 | `rescan-redaction [--dry-run]` | Re-apply current redaction rules to stored history + drop stale embeddings |
 | `vacuum` | Overwrite freed pages (`secure_delete=ON`) and compact DB |
 | `session list [-l N]` | Recent sessions with summary stats |
@@ -181,14 +183,16 @@ tapeworm scrubs credential-like values before storing any command. The tokenizer
 
 Covered long flags: `--password`, `--passwd`, `--pass`, `--passphrase`, `--pwd`, `--token`, `--session-token`, `--refresh-token`, `--jwt`, `--credential`, `--credentials`, `--secret`, `--secret-key`, `--secret-access-key`, `--api-key`, `--apikey`, `--auth`, `--auth-token`, `--bearer`, `--private-key`, `--signing-key`, `--access-key`, `--access-key-id`, `--client-secret`.
 
-Env-var substrings: `PASSWORD`, `PASSWD`, `SECRET`, `TOKEN`, `API_KEY`, `APIKEY`, `AUTH`, `BEARER`, `PRIVATE_KEY`, `ACCESS_KEY`, `SIGNING_KEY`, `CLIENT_SECRET`.
+Env-var substrings: `PASSWORD`, `PASSWD`, `SECRET`, `TOKEN`, `API_KEY`, `APIKEY`, `AUTH`, `BEARER`, `PRIVATE_KEY`, `ACCESS_KEY`, `SIGNING_KEY`, `CLIENT_SECRET`, plus `*_PWD` (`MYSQL_PWD`, `PGPWD`) and trailing `*_KEY` (`DEPLOY_KEY`). Standalone `PWD` and `OLDPWD` are never redacted. Colon-less URL tokens (`https://<16+char-token>@github.com/…`) are also redacted.
 
 **Context-sensitive `-p`:** `-p` (standalone and concatenated) is only redacted for password-accepting tools (`mysql`, `mysqldump`, `psql`, `mongo`, `redis-cli`, `smbclient`, `7z`, `zip`, `unzip`, etc.) so `mkdir -p`, `find -print`, `docker run -p`, `cp -pr`, `git log -p`, and `ssh -p` are preserved verbatim.
 
 **Shell-side & privacy controls:**
 - Prefix a command with a space (shell hooks skip leading-space commands automatically, matching `HISTIGNORE=" *"` / `setopt HIST_IGNORE_SPACE`), or set `TAPEWORM_DISABLE=1` to pause recording in a shell.
 - Configure `[privacy]` `exclude_paths` / `exclude_patterns` in `config.toml` to never record commands in sensitive directories.
-- Remediate historical entries at any time with `tapeworm rescan-redaction --dry-run`, `tapeworm forget <pattern> --dry-run`, or `tapeworm prune --before 90d`.
+- Remediate historical entries at any time with `tapeworm rescan-redaction --dry-run`, `tapeworm forget <pattern> --dry-run`, or `tapeworm prune --before 90d`. Broad `forget` matches (> 50 rows or > 10% of history) require `--yes` and support `--backup <path>` (`VACUUM INTO`) before deletion.
+
+**Erasure limits:** `forget`, `prune`, `rescan-redaction`, and `vacuum` enable `PRAGMA secure_delete=ON`, run `VACUUM`, and truncate the WAL (`PRAGMA wal_checkpoint(TRUNCATE)`). However, SQLite/filesystem erasure cannot guarantee zero physical residue across CoW filesystems, SSD wear levelling, or prior backups/snapshots — if a real secret was ever recorded in plaintext, **rotating the credential is the only true containment**.
 
 ---
 
@@ -315,7 +319,7 @@ tapeworm pipes
 | Archetype | Colour | Trigger |
 |-----------|--------|---------|
 | `unknown` | Grey | < 3 commands; insufficient data |
-| `burst` | Cyan | `mean_gap` < 2 s AND ≥ 5 commands — scripted, muscle memory |
+| `burst` | Cyan | `mean_gap` < 2.5 s AND ≥ 5 commands — scripted, muscle memory |
 | `debugging` | Red | `failure_rate` > 35% — error/fix/retry cycle |
 | `focused` | Green | `tool_entropy` < 0.45 — narrow toolset, single deep task |
 | `exploratory` | Yellow | `tool_entropy` ≥ 0.45 — varied tools, open-ended work |
@@ -502,7 +506,7 @@ Schema migrations are tracked in a `schema_versions` ledger table (version, appl
 tapeworm config validate
 ```
 
-Current versions: v1 = base schema, v2 = `gap_ms` column, v3 = composite indexes for failure chains and pipeline self-joins, v4 = re-parse `pipeline_steps` without shell grammar keywords. The database directory and files are restricted to `0700`/`0600` on Unix.
+Current versions: v1 = base schema, v2 = `gap_ms` column, v3 = composite indexes for failure chains and pipeline self-joins, v4 = re-parse `pipeline_steps` without shell grammar keywords, v5 = millisecond `timestamp_ms` for sub-second ordering + metacharacter tool cleanup. The database directory and files are restricted to `0700`/`0600` on Unix.
 
 **Direct SQL access:**
 ```bash

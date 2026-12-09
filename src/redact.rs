@@ -124,6 +124,17 @@ fn is_header_flag(s: &str) -> bool {
     }
 }
 
+fn is_secret_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    if upper == "PWD" || upper == "OLDPWD" {
+        return false;
+    }
+    SECRET_ENV_SUBSTRINGS.iter().any(|s| upper.contains(s))
+        || upper.ends_with("_PWD")
+        || upper == "PGPWD"
+        || upper.ends_with("_KEY")
+}
+
 fn tool_uses_short_p_for_password(tool: &str) -> bool {
     SHORT_P_PASSWORD_TOOLS.contains(&tool)
 }
@@ -238,13 +249,10 @@ fn redact_step(segments: &[Segment], short_p_is_secret: bool, out: &mut String) 
                         out.push_str(&redact_header_value(value));
                         continue;
                     }
-                    if !flag.starts_with('-') {
-                        let key_upper = flag.to_ascii_uppercase();
-                        if SECRET_ENV_SUBSTRINGS.iter().any(|s| key_upper.contains(s)) {
-                            out.push_str(flag);
-                            out.push_str("=<REDACTED>");
-                            continue;
-                        }
+                    if !flag.starts_with('-') && is_secret_env_name(flag) {
+                        out.push_str(flag);
+                        out.push_str("=<REDACTED>");
+                        continue;
                     }
                 }
 
@@ -361,7 +369,8 @@ fn redact_inline_secrets(token: &str) -> String {
     redact_known_token_prefixes(&after_url)
 }
 
-/// Replace `pass` in any `scheme://user:pass@host` span inside `token`.
+/// Replace `pass` in `scheme://user:pass@host` OR a long token-as-username in
+/// `scheme://<token>@host` (e.g. GitHub PAT URL form `https://<pat>@github.com/x/y`).
 fn redact_url_userinfo(token: &str) -> String {
     let Some(scheme_pos) = token.find("://") else {
         return token.to_string();
@@ -379,20 +388,42 @@ fn redact_url_userinfo(token: &str) -> String {
         return token.to_string();
     };
     let userinfo = &authority[..at_rel];
-    let Some(colon_rel) = userinfo.find(':') else {
-        return token.to_string();
-    };
-    let pass_start = authority_start + colon_rel + 1;
-    let pass_end = authority_start + at_rel;
-    if pass_start >= pass_end {
-        return token.to_string();
+    if let Some(colon_rel) = userinfo.find(':') {
+        let pass_start = authority_start + colon_rel + 1;
+        let pass_end = authority_start + at_rel;
+        if pass_start >= pass_end {
+            return token.to_string();
+        }
+        let mut out = String::with_capacity(token.len());
+        out.push_str(&token[..pass_start]);
+        out.push_str("<REDACTED>");
+        out.push_str(&token[pass_end..]);
+        out
+    } else if looks_like_bare_url_token(userinfo) {
+        let mut out = String::with_capacity(token.len());
+        out.push_str(&token[..authority_start]);
+        out.push_str("<REDACTED>");
+        out.push_str(&token[authority_start + at_rel..]);
+        out
+    } else {
+        token.to_string()
     }
+}
 
-    let mut out = String::with_capacity(token.len());
-    out.push_str(&token[..pass_start]);
-    out.push_str("<REDACTED>");
-    out.push_str(&token[pass_end..]);
-    out
+/// Heuristic for colon-less URL userinfo tokens (e.g. `https://<token>@github.com/org/repo`):
+/// 16+ ASCII token chars containing at least one digit or mixed case, avoiding short or
+/// plain lowercase usernames (`git`, `anonymous`, `readonly`).
+fn looks_like_bare_url_token(userinfo: &str) -> bool {
+    if userinfo.len() < 16 || userinfo == "<REDACTED>" {
+        return false;
+    }
+    let has_digit = userinfo.bytes().any(|b| b.is_ascii_digit());
+    let has_upper = userinfo.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = userinfo.bytes().any(|b| b.is_ascii_lowercase());
+    let all_token = userinfo
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    all_token && (has_digit || (has_upper && has_lower))
 }
 
 /// Known high-specificity secret prefixes and their minimum total token length.
@@ -829,5 +860,53 @@ mod tests {
             redact_command("curl --token `echo \\`whoami\\`` https://host"),
             "curl --token <REDACTED> https://host"
         );
+    }
+
+    #[test]
+    fn table_driven_redaction_matrix() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "env MYSQL_PWD=hunter mysql -u root",
+                "env MYSQL_PWD=<REDACTED> mysql -u root",
+            ),
+            (
+                "DEPLOY_KEY=xyz123 ./ship.sh",
+                "DEPLOY_KEY=<REDACTED> ./ship.sh",
+            ),
+            ("PWD=/tmp/work cargo test", "PWD=/tmp/work cargo test"),
+            ("OLDPWD=/tmp ls", "OLDPWD=/tmp ls"),
+            (
+                "git clone https://a1b2c3d4e5f6g7h8i9j0@github.com/org/repo.git",
+                "git clone https://<REDACTED>@github.com/org/repo.git",
+            ),
+            (
+                "git clone ssh://git@github.com/org/repo.git",
+                "git clone ssh://git@github.com/org/repo.git",
+            ),
+            ("redis-cli -p s3cr3t ping", "redis-cli -p <REDACTED> ping"),
+            (
+                "7z a -ps3cr3t arch.7z file",
+                "7z a -p<REDACTED> arch.7z file",
+            ),
+            ("tar -xzpf archive.tar.gz", "tar -xzpf archive.tar.gz"),
+            ("nmap -Pn 10.0.0.1", "nmap -Pn 10.0.0.1"),
+            (
+                r#"curl -H "Proxy-Authorization: Basic dXNlcjpwYXNz" https://x"#,
+                r#"curl -H "Proxy-Authorization: Basic <REDACTED>" https://x"#,
+            ),
+            (
+                r#"curl -H "Accept: application/json" https://x"#,
+                r#"curl -H "Accept: application/json" https://x"#,
+            ),
+            (
+                "tool --refresh-token abc123",
+                "tool --refresh-token <REDACTED>",
+            ),
+            ("tool --jwt=eyJfoo", "tool --jwt=<REDACTED>"),
+            ("tool --credentials /tmp/c", "tool --credentials <REDACTED>"),
+        ];
+        for &(input, expected) in cases {
+            assert_eq!(redact_command(input), expected, "input: {input}");
+        }
     }
 }

@@ -8,16 +8,16 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const CURRENT_SCHEMA_VERSION: i64 = 4;
+const CURRENT_SCHEMA_VERSION: i64 = 5;
 
 const COMMAND_COLS: &str =
-    "id, timestamp_unix, timestamp_iso, command, cwd, exit_code, duration_ms, gap_ms, shell, user, hostname, session_id";
+    "id, timestamp_unix, timestamp_ms, timestamp_iso, command, cwd, exit_code, duration_ms, gap_ms, shell, user, hostname, session_id";
 
 const COMMAND_COLS_F: &str =
-    "f.id, f.timestamp_unix, f.timestamp_iso, f.command, f.cwd, f.exit_code, f.duration_ms, f.gap_ms, f.shell, f.user, f.hostname, f.session_id";
+    "f.id, f.timestamp_unix, f.timestamp_ms, f.timestamp_iso, f.command, f.cwd, f.exit_code, f.duration_ms, f.gap_ms, f.shell, f.user, f.hostname, f.session_id";
 
 const COMMAND_COLS_R: &str =
-    "r.id, r.timestamp_unix, r.timestamp_iso, r.command, r.cwd, r.exit_code, r.duration_ms, r.gap_ms, r.shell, r.user, r.hostname, r.session_id";
+    "r.id, r.timestamp_unix, r.timestamp_ms, r.timestamp_iso, r.command, r.cwd, r.exit_code, r.duration_ms, r.gap_ms, r.shell, r.user, r.hostname, r.session_id";
 
 /// Resolve database path with precedence: explicit `--db-path` > `$TAPEWORM_DB` > XDG data dir.
 pub fn db_path(override_path: Option<&Path>) -> PathBuf {
@@ -182,22 +182,52 @@ fn migrate(conn: &mut Connection) -> Result<()> {
 
     // v4: re-parse pipeline_steps so shell keywords (for/while/do/done/then/fi) and
     // improved wrapper specs clean existing corpora.
-    apply_migration(conn, 4, |tx| {
-        tx.execute("DELETE FROM pipeline_steps", [])?;
-        let rows: Vec<(i64, String)> = {
-            let mut stmt = tx.prepare("SELECT id, command FROM commands ORDER BY id ASC")?;
-            let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            mapped.collect::<rusqlite::Result<_>>()?
-        };
-        for (cmd_id, cmd_text) in rows {
-            let steps = crate::parse::parse_pipeline(&cmd_text);
-            if !steps.is_empty() {
-                insert_pipeline_steps(tx, cmd_id, &steps)?;
-            }
+    apply_migration(conn, 4, reparse_all_pipeline_steps)?;
+
+    // v5: millisecond-precision `timestamp_ms` for exact ordering of sub-second bursts (N1),
+    // plus re-parse `pipeline_steps` to remove pasted-code metacharacter junk (N6).
+    apply_migration(conn, 5, |tx| {
+        let has_col: bool = tx.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('commands') WHERE name = 'timestamp_ms'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )? > 0;
+        if !has_col {
+            tx.execute(
+                "ALTER TABLE commands ADD COLUMN timestamp_ms INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
         }
+        tx.execute(
+            "UPDATE commands SET timestamp_ms = timestamp_unix * 1000 WHERE timestamp_ms = 0",
+            [],
+        )?;
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_commands_ts_ms
+                 ON commands(timestamp_ms DESC, id DESC);
+             CREATE INDEX IF NOT EXISTS idx_commands_session_ts_ms
+                 ON commands(session_id, timestamp_ms, id);",
+        )?;
+        reparse_all_pipeline_steps(tx)?;
         Ok(())
     })?;
 
+    Ok(())
+}
+
+fn reparse_all_pipeline_steps(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    tx.execute("DELETE FROM pipeline_steps", [])?;
+    let rows: Vec<(i64, String)> = {
+        let mut stmt = tx.prepare("SELECT id, command FROM commands ORDER BY id ASC")?;
+        let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        mapped.collect::<rusqlite::Result<_>>()?
+    };
+    for (cmd_id, cmd_text) in rows {
+        let steps = crate::parse::parse_pipeline(&cmd_text);
+        if !steps.is_empty() {
+            insert_pipeline_steps(tx, cmd_id, &steps)?;
+        }
+    }
     Ok(())
 }
 
@@ -256,16 +286,17 @@ fn record_from_row(row: &Row<'_>, offset: usize) -> rusqlite::Result<CommandReco
     Ok(CommandRecord {
         id: Some(row.get(offset)?),
         timestamp_unix: row.get(offset + 1)?,
-        timestamp_iso: row.get(offset + 2)?,
-        command: row.get(offset + 3)?,
-        cwd: row.get(offset + 4)?,
-        exit_code: row.get(offset + 5)?,
-        duration_ms: row.get(offset + 6)?,
-        gap_ms: row.get(offset + 7)?,
-        shell: row.get(offset + 8)?,
-        user: row.get(offset + 9)?,
-        hostname: row.get(offset + 10)?,
-        session_id: row.get(offset + 11)?,
+        timestamp_ms: row.get(offset + 2)?,
+        timestamp_iso: row.get(offset + 3)?,
+        command: row.get(offset + 4)?,
+        cwd: row.get(offset + 5)?,
+        exit_code: row.get(offset + 6)?,
+        duration_ms: row.get(offset + 7)?,
+        gap_ms: row.get(offset + 8)?,
+        shell: row.get(offset + 9)?,
+        user: row.get(offset + 10)?,
+        hostname: row.get(offset + 11)?,
+        session_id: row.get(offset + 12)?,
     })
 }
 
@@ -295,11 +326,12 @@ pub fn insert_with_steps(
 pub fn insert(conn: &Connection, r: &CommandRecord) -> Result<i64> {
     conn.execute(
         "INSERT INTO commands
-         (timestamp_unix, timestamp_iso, command, cwd, exit_code,
+         (timestamp_unix, timestamp_ms, timestamp_iso, command, cwd, exit_code,
           duration_ms, gap_ms, shell, user, hostname, session_id)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
         params![
             r.timestamp_unix,
+            r.timestamp_ms,
             r.timestamp_iso,
             r.command,
             r.cwd,
@@ -417,9 +449,9 @@ fn build_filter_sql(filter: &CommandFilter<'_>) -> (String, Vec<rusqlite::types:
 pub fn query_commands(conn: &Connection, filter: &CommandFilter<'_>) -> Result<Vec<CommandRecord>> {
     let (where_sql, mut bind_values) = build_filter_sql(filter);
     let order_sql = if filter.ascending {
-        "ORDER BY timestamp_unix ASC, id ASC"
+        "ORDER BY timestamp_ms ASC, id ASC"
     } else {
-        "ORDER BY timestamp_unix DESC, id DESC"
+        "ORDER BY timestamp_ms DESC, id DESC"
     };
     let limit_sql = if let Some(lim) = filter.limit {
         bind_values.push(rusqlite::types::Value::Integer(lim as i64));
@@ -444,7 +476,7 @@ where
 {
     let (where_sql, bind_values) = build_filter_sql(filter);
     let sql = format!(
-        "SELECT {COMMAND_COLS} FROM commands {where_sql} ORDER BY timestamp_unix ASC, id ASC"
+        "SELECT {COMMAND_COLS} FROM commands {where_sql} ORDER BY timestamp_ms ASC, id ASC"
     );
     let mut stmt = conn.prepare(&sql)?;
     let params_vec: Vec<&dyn rusqlite::ToSql> = bind_values
@@ -458,9 +490,35 @@ where
     Ok(())
 }
 
-// --- Remediation / retention commands (H1) ---
+// --- Remediation / retention commands (H1, N3, N4) ---
 
-/// Find (and optionally securely delete + VACUUM) commands matching substring `pattern`.
+pub fn total_count(conn: &Connection) -> Result<usize> {
+    let n: i64 = conn.query_row("SELECT COUNT(*) FROM commands", [], |r| r.get(0))?;
+    Ok(n.max(0) as usize)
+}
+
+/// Write a consistent standalone backup of the database via `VACUUM INTO`, with `0600` perms.
+pub fn backup_into(conn: &Connection, dest: &Path) -> Result<()> {
+    if dest.exists() {
+        bail!("backup path already exists: {}", dest.display());
+    }
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let dest_str = dest.to_string_lossy().to_string();
+    conn.execute("VACUUM INTO ?1", params![dest_str])?;
+    tighten_permissions(dest);
+    Ok(())
+}
+
+fn compact_and_truncate_wal(conn: &Connection) -> Result<()> {
+    conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+    Ok(())
+}
+
+/// Find (and optionally delete + compact) commands matching substring `pattern`.
 pub fn forget_matching(
     conn: &mut Connection,
     pattern: &str,
@@ -491,11 +549,11 @@ pub fn forget_matching(
         )?;
         tx.commit()?;
     }
-    conn.execute_batch("VACUUM;")?;
+    compact_and_truncate_wal(conn)?;
     Ok(matched)
 }
 
-/// Count (and optionally securely delete + VACUUM) commands older than `cutoff_unix`.
+/// Count (and optionally delete + compact) commands older than `cutoff_unix`.
 pub fn prune_before(conn: &mut Connection, cutoff_unix: i64, dry_run: bool) -> Result<usize> {
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM commands WHERE timestamp_unix < ?1",
@@ -516,7 +574,7 @@ pub fn prune_before(conn: &mut Connection, cutoff_unix: i64, dry_run: bool) -> R
         )?;
         tx.commit()?;
     }
-    conn.execute_batch("VACUUM;")?;
+    compact_and_truncate_wal(conn)?;
     Ok(count)
 }
 
@@ -569,13 +627,14 @@ pub fn rescan_redaction(
         }
         tx.commit()?;
     }
-    conn.execute_batch("VACUUM;")?;
+    compact_and_truncate_wal(conn)?;
     Ok(changes)
 }
 
-/// Overwrite freed pages and compact the SQLite database file.
+/// Compact the SQLite database file and checkpoint/truncate its WAL.
 pub fn vacuum(conn: &Connection) -> Result<()> {
-    conn.execute_batch("PRAGMA secure_delete=ON; VACUUM;")?;
+    conn.execute_batch("PRAGMA secure_delete=ON;")?;
+    compact_and_truncate_wal(conn)?;
     Ok(())
 }
 
@@ -629,7 +688,7 @@ pub fn failure_chains(
              SELECT
                  id,
                  exit_code,
-                 LEAD(id) OVER (PARTITION BY session_id ORDER BY timestamp_unix ASC, id ASC) AS next_id
+                 LEAD(id) OVER (PARTITION BY session_id ORDER BY timestamp_ms ASC, id ASC) AS next_id
              FROM commands
              WHERE session_id != ''
          )
@@ -639,12 +698,12 @@ pub fn failure_chains(
          JOIN commands r ON r.id = o.next_id
          WHERE o.exit_code != 0
            AND o.next_id IS NOT NULL
-         ORDER BY f.timestamp_unix DESC, f.id DESC
+         ORDER BY f.timestamp_ms DESC, f.id DESC
          LIMIT ?1"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params![limit as i64], |row| {
-        Ok((record_from_row(row, 0)?, record_from_row(row, 12)?))
+        Ok((record_from_row(row, 0)?, record_from_row(row, 13)?))
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -1090,7 +1149,7 @@ pub fn tainted_step_rows(
                  WHERE ps.command_id = c.id AND ps.raw LIKE '%<REDACTED>%'
              )
              {since_clause}
-             ORDER BY c.timestamp_unix DESC, c.id DESC
+             ORDER BY c.timestamp_ms DESC, c.id DESC
              {limit_clause}
          )
          SELECT c.id, c.command, c.timestamp_iso,
@@ -1098,7 +1157,7 @@ pub fn tainted_step_rows(
          FROM commands c
          JOIN target_cmds t ON t.id = c.id
          JOIN pipeline_steps ps ON ps.command_id = c.id
-         ORDER BY c.timestamp_unix DESC, c.id DESC, ps.step_index ASC"
+         ORDER BY c.timestamp_ms DESC, c.id DESC, ps.step_index ASC"
     );
 
     let mut stmt = conn.prepare(&sql)?;
@@ -1139,19 +1198,18 @@ mod tests {
         gap_ms: i64,
         session: &str,
     ) -> CommandRecord {
-        let mut r = CommandRecord::from_input(RecordInput {
+        CommandRecord::from_input(RecordInput {
             command: cmd.to_string(),
             cwd: "/tmp".to_string(),
             exit_code,
             duration_ms: 10,
             gap_ms,
+            started_at_ms: Some(ts * 1000),
             shell: "zsh".to_string(),
             user: "tester".to_string(),
             hostname: "host".to_string(),
             session_id: session.to_string(),
-        });
-        r.timestamp_unix = ts;
-        r
+        })
     }
 
     fn mem_legacy_with_gap_ms() -> Connection {
@@ -1471,6 +1529,65 @@ mod tests {
         let file_mode = std::fs::metadata(&db_file).unwrap().permissions().mode() & 0o777;
         assert_eq!(dir_mode, 0o700);
         assert_eq!(file_mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subsecond_timestamp_ms_orders_out_of_order_inserts_and_failure_chains() {
+        let conn = mem();
+        // Simulate detached `record` processes finishing out of order inside the SAME second:
+        // Execution order: c1 (1000.100, fail) -> c2 (1000.250, ok) -> c3 (1000.400, ok)
+        // DB insertion order: c3, c1, c2
+        for (cmd, ms, exit) in [
+            ("c3", 1_000_400, 0),
+            ("c1", 1_000_100, 1),
+            ("c2", 1_000_250, 0),
+        ] {
+            let r = CommandRecord::from_input(RecordInput {
+                command: cmd.to_string(),
+                cwd: "/tmp".to_string(),
+                exit_code: exit,
+                duration_ms: 5,
+                gap_ms: 150,
+                started_at_ms: Some(ms),
+                shell: "zsh".to_string(),
+                user: "t".to_string(),
+                hostname: "h".to_string(),
+                session_id: "burst-s".to_string(),
+            });
+            insert(&conn, &r).unwrap();
+        }
+
+        let ordered = query_commands(
+            &conn,
+            &CommandFilter {
+                session_id: Some("burst-s"),
+                ascending: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let names: Vec<&str> = ordered.iter().map(|r| r.command.as_str()).collect();
+        assert_eq!(names, vec!["c1", "c2", "c3"]);
+
+        // failure_chains must pair c1 with c2 (not c3 or nothing)
+        let chains = failure_chains(&conn, 10).unwrap();
+        assert_eq!(chains.len(), 1);
+        assert_eq!(chains[0].0.command, "c1");
+        assert_eq!(chains[0].1.command, "c2");
+    }
+
+    #[test]
+    fn backup_into_creates_valid_copy() {
+        let dir = std::env::temp_dir().join(format!("tapeworm_bak_test_{}", uuid::Uuid::new_v4()));
+        let db_file = dir.join("history.db");
+        let bak_file = dir.join("history.bak.db");
+        let conn = open(Some(&db_file)).unwrap();
+        insert(&conn, &make_record("important_cmd", 100, 0, 0, "s1")).unwrap();
+        backup_into(&conn, &bak_file).unwrap();
+        assert!(bak_file.exists());
+        let bak_conn = Connection::open(&bak_file).unwrap();
+        assert_eq!(total_count(&bak_conn).unwrap(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

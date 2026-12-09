@@ -661,9 +661,9 @@ pub fn print_archetype_explain(f: &SessionFeatures, c: &Classification) {
     let gap_ok = f.mean_gap_ms > 0.0 && f.mean_gap_ms < BURST_MAX_GAP_MS;
     let cnt_ok = f.cmd_count >= BURST_MIN_CMDS;
     let gate3_fire = gap_ok && cnt_ok;
-    let burst_secs = (BURST_MAX_GAP_MS / 1000.0) as i64;
+    let burst_secs = BURST_MAX_GAP_MS / 1000.0;
     println!(
-        "  {} gap < {burst_secs}s AND cmds ≥ {BURST_MIN_CMDS}?   {}  AND  {}  →  {}",
+        "  {} gap < {burst_secs:.1}s AND cmds ≥ {BURST_MIN_CMDS}? {}  AND  {}  →  {}",
         if gate3_fire {
             "✓".green()
         } else {
@@ -671,7 +671,7 @@ pub fn print_archetype_explain(f: &SessionFeatures, c: &Classification) {
         },
         if f.mean_gap_ms > 0.0 {
             format!(
-                "{} < {burst_secs}s {}",
+                "{} < {burst_secs:.1}s {}",
                 fmt_gap(f.mean_gap_ms as i64),
                 if gap_ok { "✓" } else { "✗" }
             )

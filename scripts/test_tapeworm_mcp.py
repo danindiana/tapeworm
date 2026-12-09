@@ -156,12 +156,36 @@ class TestHelpers:
         trunc = _fmt_rows([("id",)], [(1,)], truncated=True)
         assert f"truncated at {MAX_ROWS}" in trunc
 
-    def test_scrub_cell_redacts_legacy_plaintext_secrets(self):
-        assert "hunter2" not in _scrub_cell("rtsp://admin:hunter2@192.168.1.64:554/stream")
-        assert "hunter2" not in _scrub_cell('curl -u "admin:hunter2" https://api.x')
-        assert "mysecret" not in _scrub_cell('curl -H "Authorization: Bearer mysecret" https://api.x')
-        assert "ghp_" not in _scrub_cell("echo ghp_1234567890abcdefghij1234567890")
-        assert _scrub_cell("cargo build --release") == "cargo build --release"
+    @pytest.mark.parametrize(
+        "raw,must_not_contain,must_contain",
+        [
+            ("rtsp://admin:hunter2@192.168.1.64:554/stream", "hunter2", "admin:<REDACTED>@"),
+            ('curl -u "admin:hunter2" https://api.x', "hunter2", "admin:<REDACTED>"),
+            ('curl -H "Authorization: Bearer mysecret" https://api.x', "mysecret", "Bearer <REDACTED>"),
+            ("echo ghp_1234567890abcdefghij1234567890", "ghp_", "<REDACTED>"),
+            ("mysql -u root -ps3cr3t -h localhost", "s3cr3t", "-p<REDACTED>"),
+            ("mysql -u root -p s3cr3t -h localhost", "s3cr3t", "-p <REDACTED>"),
+            ("env MYSQL_PWD=hunter mysql -u root", "hunter", "MYSQL_PWD=<REDACTED>"),
+            ("DEPLOY_KEY=xyz123 ./ship.sh", "xyz123", "DEPLOY_KEY=<REDACTED>"),
+        ],
+    )
+    def test_scrub_cell_redacts_legacy_plaintext_secrets(self, raw, must_not_contain, must_contain):
+        scrubbed = _scrub_cell(raw)
+        assert must_not_contain not in scrubbed
+        assert must_contain in scrubbed
+
+    @pytest.mark.parametrize(
+        "benign",
+        [
+            "cargo build --release",
+            "mkdir -p /tmp/newdir",
+            "find . -type f -print",
+            "docker run -p 8080:80 nginx",
+            "ssh -p 2222 user@host",
+        ],
+    )
+    def test_scrub_cell_preserves_benign_commands(self, benign):
+        assert _scrub_cell(benign) == benign
 
 
 @pytest.fixture

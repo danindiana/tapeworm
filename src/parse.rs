@@ -269,11 +269,24 @@ fn find_wrapper(tok: &str) -> Option<&'static WrapperSpec> {
     WRAPPER_SPECS.iter().find(|w| w.name == tok)
 }
 
+fn is_invalid_tool_name(tok: &str) -> bool {
+    tok.is_empty()
+        || tok.contains("+=")
+        || tok.chars().any(|c| {
+            matches!(
+                c,
+                '(' | ')' | '{' | '}' | '$' | '"' | '\'' | '`' | '<' | '>' | ',' | ';' | '='
+            )
+        })
+}
+
 /// Extract the tool name from a pipeline step string.
 ///
 /// Strips shell grammar keywords (`for`, `while`, `do`, `done`, `then`, `fi`, …),
 /// leading env-var assignments (`FOO=bar`), known wrapper commands and their
 /// flags/positional args, leading subshell parens, and path prefixes.
+/// Rejects shell function definitions (`foo(){`) and pasted code tokens containing
+/// metacharacters (`(){}$"'`<>`, `+=`, `,`).
 pub fn extract_tool(step: &str) -> String {
     let mut active_wrapper: Option<&'static WrapperSpec> = None;
     let mut remaining_positional: usize = 0;
@@ -281,7 +294,12 @@ pub fn extract_tool(step: &str) -> String {
     let mut seen_non_keyword = false;
 
     for raw_tok in step.split_ascii_whitespace() {
-        let tok = raw_tok.trim_start_matches('(').trim_end_matches(')');
+        // Function definition syntax (`foo()`, `foo(){`) — entire step is a definition header
+        if !seen_non_keyword && (raw_tok.contains("()") || raw_tok.ends_with("){")) {
+            return String::new();
+        }
+        // Only strip leading `(` for grouped subshells like `(cd /tmp && ls)`
+        let tok = raw_tok.trim_start_matches('(');
         if tok.is_empty() {
             continue;
         }
@@ -331,8 +349,23 @@ pub fn extract_tool(step: &str) -> String {
 
         seen_non_keyword = true;
 
+        // Strip trailing `)` only if raw_tok started with `(` (single-word subshell `(ls)`)
+        let cleaned = if raw_tok.starts_with('(') {
+            tok.trim_end_matches(')')
+        } else {
+            tok
+        };
+
+        // Reject pasted code / array assignments / metacharacter junk (N6)
+        if is_invalid_tool_name(cleaned) {
+            return String::new();
+        }
+
         // Chained or initial wrapper detection (strip path prefix so `/usr/bin/sudo` matches)
-        let basename = tok.rsplit('/').next().unwrap_or(tok);
+        let basename = cleaned.rsplit('/').next().unwrap_or(cleaned);
+        if is_invalid_tool_name(basename) {
+            return String::new();
+        }
         if let Some(spec) = find_wrapper(basename) {
             active_wrapper = Some(spec);
             remaining_positional = spec.positional_args;
@@ -545,5 +578,20 @@ mod tests {
     fn extract_tool_empty() {
         assert_eq!(extract_tool("   "), "");
         assert_eq!(extract_tool("FOO=bar BAR=baz"), "");
+    }
+
+    #[test]
+    fn rejects_function_defs_and_pasted_code_metacharacters() {
+        for junk in [
+            "_mc_precmd(){ echo hi; }",
+            "precmd_functions+=(_mc_precmd)",
+            r#"print(f"- hello")"#,
+            r#"print(f"Cost: {x}")"#,
+            "j∈Sorted(Pi,l,:)",
+        ] {
+            assert_eq!(extract_tool(junk), "", "should reject junk tool: {junk}");
+        }
+        // Valid subshell grouping still works
+        assert_eq!(extract_tool("(ls)"), "ls");
     }
 }

@@ -63,6 +63,9 @@ enum Commands {
         /// Milliseconds since the previous command finished (idle + think time)
         #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
         gap: i64,
+        /// Command start timestamp in epoch milliseconds (captured synchronously in shell hook)
+        #[arg(long)]
+        started_at: Option<i64>,
         #[arg(long, default_value = "")]
         session: String,
         /// Also embed this command inline (silently skips if Ollama unavailable)
@@ -211,16 +214,22 @@ enum Commands {
         today: bool,
     },
 
-    /// Securely delete commands matching a substring (with cascade + VACUUM)
+    /// Delete commands matching a substring (with cascade, compaction, and safety guard)
     Forget {
         /// Substring pattern to match against recorded commands
         pattern: String,
         /// Show matching rows without deleting anything
         #[arg(long)]
         dry_run: bool,
+        /// Confirm broad deletions (>50 rows or >10% of history)
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Write a consistent SQLite backup (`VACUUM INTO`) to PATH before deleting
+        #[arg(long)]
+        backup: Option<PathBuf>,
     },
 
-    /// Delete commands older than a retention window (with cascade + VACUUM)
+    /// Delete commands older than a retention window (with cascade and compaction)
     Prune {
         /// Delete commands older than this duration (e.g. 90d, 12w)
         #[arg(long)]
@@ -228,6 +237,9 @@ enum Commands {
         /// Report how many rows would be deleted without deleting
         #[arg(long)]
         dry_run: bool,
+        /// Write a consistent SQLite backup (`VACUUM INTO`) to PATH before pruning
+        #[arg(long)]
+        backup: Option<PathBuf>,
     },
 
     /// Re-apply current redaction rules to stored history rows (and drop stale embeddings)
@@ -237,7 +249,7 @@ enum Commands {
         dry_run: bool,
     },
 
-    /// Overwrite freed SQLite pages (secure_delete) and compact the database file
+    /// Compact the SQLite database file and truncate its WAL
     Vacuum,
 
     /// Show active configuration path and values, or validate the config file
@@ -302,6 +314,14 @@ fn resolve_since(since: Option<&str>, today: bool) -> Result<Option<i64>> {
     })
 }
 
+const FORGET_CONFIRM_ROWS: usize = 50;
+
+/// Returns true when a `forget` match set is broad enough (>50 rows or >10% of the corpus)
+/// to require explicit `--yes` consent before deleting.
+fn forget_needs_confirmation(matched: usize, total: usize) -> bool {
+    matched > FORGET_CONFIRM_ROWS || (total > 0 && matched * 10 > total)
+}
+
 fn load_single_session_classification(
     conn: &rusqlite::Connection,
     session_id: &str,
@@ -342,6 +362,7 @@ fn main() -> Result<()> {
             exit,
             duration,
             gap,
+            started_at,
             session,
             embed: do_embed,
         } => {
@@ -371,6 +392,7 @@ fn main() -> Result<()> {
                 exit_code: exit,
                 duration_ms: duration,
                 gap_ms: gap,
+                started_at_ms: started_at,
                 shell: shell_name,
                 user,
                 hostname,
@@ -707,33 +729,74 @@ fn main() -> Result<()> {
             display::print_taint(&pipelines, all);
         }
 
-        Commands::Forget { pattern, dry_run } => {
+        Commands::Forget {
+            pattern,
+            dry_run,
+            yes,
+            backup,
+        } => {
             let mut conn = db::open(db_override)?;
-            let matched = db::forget_matching(&mut conn, &pattern, dry_run)?;
-            if matched.is_empty() {
+            let preview = db::forget_matching(&mut conn, &pattern, true)?;
+            if preview.is_empty() {
                 println!("{}", "No matching commands found.".yellow());
             } else if dry_run {
                 println!(
                     "{} {} command(s) would be deleted (dry-run):",
                     "⚠".yellow(),
-                    matched.len()
+                    preview.len()
                 );
-                display::print_log(&matched[..matched.len().min(50)]);
-                if matched.len() > 50 {
-                    println!("  … and {} more", matched.len() - 50);
+                display::print_log(&preview[..preview.len().min(50)]);
+                if preview.len() > 50 {
+                    println!("  … and {} more", preview.len() - 50);
                 }
             } else {
+                let total = db::total_count(&conn)?;
+                if !yes && forget_needs_confirmation(preview.len(), total) {
+                    let pct = if total > 0 {
+                        (preview.len() as f64 / total as f64) * 100.0
+                    } else {
+                        100.0
+                    };
+                    bail!(
+                        "Refusing to delete {} of {} commands ({pct:.1}%) without --yes. \
+                         Inspect with `tapeworm forget {:?} --dry-run` first, or re-run with --yes \
+                         (and optionally --backup <path>).",
+                        preview.len(),
+                        total,
+                        pattern
+                    );
+                }
+                if let Some(ref bak) = backup {
+                    db::backup_into(&conn, bak)
+                        .with_context(|| format!("creating backup at {}", bak.display()))?;
+                    println!("{} Backup written to {}", "✓".green(), bak.display());
+                }
+                let deleted = db::forget_matching(&mut conn, &pattern, false)?;
                 println!(
-                    "{} Deleted {} command(s) (with secure_delete + VACUUM).",
+                    "{} Deleted {} command(s); database compacted and WAL truncated (see README on erasure limits).",
                     "✓".green(),
-                    matched.len()
+                    deleted.len()
                 );
             }
         }
 
-        Commands::Prune { before, dry_run } => {
+        Commands::Prune {
+            before,
+            dry_run,
+            backup,
+        } => {
             let cutoff = timefilter::since_unix(&before).context("parsing --before duration")?;
             let mut conn = db::open(db_override)?;
+            if !dry_run {
+                if let Some(ref bak) = backup {
+                    let count = db::prune_before(&mut conn, cutoff, true)?;
+                    if count > 0 {
+                        db::backup_into(&conn, bak)
+                            .with_context(|| format!("creating backup at {}", bak.display()))?;
+                        println!("{} Backup written to {}", "✓".green(), bak.display());
+                    }
+                }
+            }
             let count = db::prune_before(&mut conn, cutoff, dry_run)?;
             if dry_run {
                 println!(
@@ -742,7 +805,7 @@ fn main() -> Result<()> {
                 );
             } else {
                 println!(
-                    "{} Pruned {count} command(s) older than {before} (with secure_delete + VACUUM).",
+                    "{} Pruned {count} command(s) older than {before}; database compacted and WAL truncated (see README on erasure limits).",
                     "✓".green()
                 );
             }
@@ -770,7 +833,7 @@ fn main() -> Result<()> {
                 }
             } else {
                 println!(
-                    "{} Scrubbed {} command(s), refreshed pipeline_steps, dropped stale embeddings, and ran VACUUM.",
+                    "{} Scrubbed {} command(s), refreshed pipeline_steps, dropped stale embeddings; database compacted and WAL truncated (see README on erasure limits).",
                     "✓".green(),
                     changes.len()
                 );
@@ -781,7 +844,7 @@ fn main() -> Result<()> {
             let conn = db::open(db_override)?;
             db::vacuum(&conn)?;
             println!(
-                "{} Vacuumed {} (with secure_delete=ON).",
+                "{} Compacted {} and truncated WAL (see README on erasure limits).",
                 "✓".green(),
                 db::db_path(db_override).display()
             );
@@ -905,6 +968,7 @@ fn export_csv(conn: &rusqlite::Connection, filter: &db::CommandFilter<'_>) -> Re
     wtr.write_record([
         "id",
         "timestamp_unix",
+        "timestamp_ms",
         "timestamp_iso",
         "command",
         "cwd",
@@ -920,6 +984,7 @@ fn export_csv(conn: &rusqlite::Connection, filter: &db::CommandFilter<'_>) -> Re
         wtr.write_record([
             r.id.map(|i| i.to_string()).unwrap_or_default(),
             r.timestamp_unix.to_string(),
+            r.timestamp_ms.to_string(),
             r.timestamp_iso,
             r.command,
             r.cwd,
@@ -971,12 +1036,30 @@ mod tests {
             "forget",
             "secret",
             "--dry-run",
+            "--yes",
+            "--backup",
+            "/tmp/bak.db",
         ])
         .unwrap();
         assert_eq!(cli.db_path.unwrap(), PathBuf::from("/tmp/test.db"));
         assert!(matches!(
             cli.command,
-            Commands::Forget { dry_run: true, .. }
+            Commands::Forget {
+                dry_run: true,
+                yes: true,
+                backup: Some(_),
+                ..
+            }
         ));
+    }
+
+    #[test]
+    fn forget_confirmation_threshold_guards_broad_deletes() {
+        assert!(!forget_needs_confirmation(1, 100));
+        assert!(!forget_needs_confirmation(10, 100)); // exactly 10%
+        assert!(forget_needs_confirmation(11, 100)); // > 10%
+        assert!(forget_needs_confirmation(6, 6)); // wipes whole small DB
+        assert!(!forget_needs_confirmation(50, 10_000));
+        assert!(forget_needs_confirmation(51, 10_000)); // > 50 rows
     }
 }

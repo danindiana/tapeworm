@@ -4,6 +4,7 @@
 //! command is embedded inline (Ollama must be reachable; failures are silent).
 //!
 //! Both hooks support:
+//! - Synchronous millisecond start timestamps (`--started-at`) for exact burst ordering
 //! - `TAPEWORM_DISABLE=1` kill switch
 //! - Leading-space privacy skip (`HIST_IGNORE_SPACE` / `HISTIGNORE=" *"`)
 //! - Re-source idempotency guard (`_TAPEWORM_LOADED`)
@@ -11,7 +12,7 @@
 
 pub fn zsh_snippet(auto_embed: bool) -> String {
     let embed_flag = if auto_embed {
-        " \\\n            --embed"
+        " \\\n                --embed"
     } else {
         ""
     };
@@ -74,6 +75,7 @@ function _tapeworm_precmd() {{
                 --exit="$_tw_exit" \
                 --duration="$_tw_duration" \
                 --gap="$_tw_gap" \
+                --started-at="$_tw_start" \
                 --session="$TAPEWORM_SESSION"{embed_flag} \
                 &>/dev/null &!
         fi
@@ -99,7 +101,7 @@ fi
 
 pub fn bash_snippet(auto_embed: bool) -> String {
     let embed_flag = if auto_embed {
-        " \\\n            --embed"
+        " \\\n                        --embed"
     } else {
         ""
     };
@@ -107,9 +109,16 @@ pub fn bash_snippet(auto_embed: bool) -> String {
         r#"
 # --- tapeworm bash integration ---
 # Install: add `eval "$(tapeworm init --shell bash)"` to ~/.bashrc
+# Note: bash pipeline capture reads `history 1`, so `set -o history` and
+#       non-zero `HISTSIZE` are required. `HISTCONTROL=ignoredups`/`ignoreboth`
+#       is automatically recovered for repeated commands.
 
 if [[ -z "${{_TAPEWORM_LOADED:-}}" ]]; then
 _TAPEWORM_LOADED=1
+
+if [[ ! -o history || "${{HISTSIZE:-500}}" == "0" ]]; then
+    printf 'tapeworm: warning: bash history is disabled (set +o history or HISTSIZE=0); commands will not be recorded\n' >&2
+fi
 
 export TAPEWORM_SESSION="$(tapeworm session-id)"
 export TAPEWORM_SHELL="bash"
@@ -119,7 +128,9 @@ _tw_gap=0
 _tw_prev_end=0
 _tw_running=0
 _tw_in_prompt=0
+_tw_first_cmd=""
 _tw_last_hist_num=""
+_tw_last_hist_cmd=""
 
 _tapeworm_now_ms() {{
     if [[ -n "${{EPOCHREALTIME:-}}" ]]; then
@@ -132,10 +143,11 @@ _tapeworm_now_ms() {{
 }}
 
 _tapeworm_debug() {{
-    # Capture timing once at the start of each user command line (not per pipeline step).
+    # Capture timing and the first simple command once per user command line.
     # The full command line (including pipes/lists) is read from `history 1` in precmd.
     if [[ "$_tw_in_prompt" == "0" && "$_tw_running" == "0" && "$BASH_COMMAND" != "_tapeworm_precmd"* ]]; then
         _tw_running=1
+        _tw_first_cmd="$BASH_COMMAND"
         _tw_start=$(_tapeworm_now_ms)
         if [[ "$_tw_prev_end" -gt 0 ]]; then
             _tw_gap=$(( _tw_start - _tw_prev_end ))
@@ -157,23 +169,33 @@ _tapeworm_precmd() {{
         if [[ "$_tw_hist" =~ ^[[:space:]]*([0-9]+)[[:space:]\*][[:space:]](.*)$ ]]; then
             local _tw_num="${{BASH_REMATCH[1]}}"
             local _tw_cmd="${{BASH_REMATCH[2]}}"
+            local _tw_should_record=0
             if [[ "$_tw_num" != "$_tw_last_hist_num" ]]; then
                 _tw_last_hist_num="$_tw_num"
-                if [[ -n "$_tw_cmd" && "$_tw_cmd" != " "* && "${{TAPEWORM_DISABLE:-0}}" != "1" ]]; then
-                    local _tw_duration=$(( _tw_end - _tw_start ))
-                    # Subshell avoids interactive job-control `[1] Done` spam
-                    ( tapeworm record \
-                        --cmd="$_tw_cmd" \
-                        --cwd="$PWD" \
-                        --exit="$_tw_exit" \
-                        --duration="$_tw_duration" \
-                        --gap="$_tw_gap" \
-                        --session="$TAPEWORM_SESSION"{embed_flag} \
-                        &>/dev/null & )
-                fi
+                _tw_last_hist_cmd="$_tw_cmd"
+                _tw_should_record=1
+            elif [[ -n "$_tw_last_hist_cmd" && "$_tw_cmd" == "$_tw_last_hist_cmd" && "$_tw_cmd" == "$_tw_first_cmd"* ]]; then
+                # Under HISTCONTROL=ignoredups / ignoreboth / erasedups, repeating the
+                # previous command keeps the same history number; verify _tw_first_cmd
+                # matches the start of _tw_cmd so ignorespace/HISTIGNORE commands stay skipped.
+                _tw_should_record=1
+            fi
+            if [[ "$_tw_should_record" == "1" && -n "$_tw_cmd" && "$_tw_cmd" != " "* && "${{TAPEWORM_DISABLE:-0}}" != "1" ]]; then
+                local _tw_duration=$(( _tw_end - _tw_start ))
+                # Subshell avoids interactive job-control `[1] Done` spam
+                ( tapeworm record \
+                    --cmd="$_tw_cmd" \
+                    --cwd="$PWD" \
+                    --exit="$_tw_exit" \
+                    --duration="$_tw_duration" \
+                    --gap="$_tw_gap" \
+                    --started-at="$_tw_start" \
+                    --session="$TAPEWORM_SESSION"{embed_flag} \
+                    &>/dev/null & )
             fi
         fi
         _tw_running=0
+        _tw_first_cmd=""
         _tw_start=0
         _tw_gap=0
         # Always advance _tw_prev_end when a command ran (even if skipped)
@@ -185,8 +207,9 @@ _tapeworm_precmd() {{
 }}
 
 # Seed baseline history number so existing history isn't recorded on shell startup
-if [[ "$(HISTTIMEFORMAT= builtin history 1)" =~ ^[[:space:]]*([0-9]+) ]]; then
+if [[ "$(HISTTIMEFORMAT= builtin history 1)" =~ ^[[:space:]]*([0-9]+)[[:space:]\*][[:space:]](.*)$ ]]; then
     _tw_last_hist_num="${{BASH_REMATCH[1]}}"
+    _tw_last_hist_cmd="${{BASH_REMATCH[2]}}"
 fi
 
 # Register PROMPT_COMMAND *before* arming DEBUG trap so this assignment isn't recorded.
@@ -215,6 +238,7 @@ mod tests {
             "--exit=",
             "--duration=",
             "--gap=",
+            "--started-at=",
             "--session=",
         ]
         .iter()
@@ -279,10 +303,12 @@ mod tests {
     }
 
     #[test]
-    fn bash_uses_history_1_for_full_pipelines() {
+    fn bash_uses_history_1_and_recovers_ignoredups() {
         let s = bash_snippet(false);
         assert!(s.contains("HISTTIMEFORMAT= builtin history 1"));
-        assert!(!s.contains("_tw_cmd=\"$BASH_COMMAND\""));
+        assert!(s.contains("_tw_first_cmd"));
+        assert!(s.contains("_tw_last_hist_cmd"));
+        assert!(s.contains("bash history is disabled"));
     }
 
     #[test]
@@ -311,5 +337,33 @@ mod tests {
     fn bash_embed_toggle() {
         assert!(!bash_snippet(false).contains("--embed"));
         assert!(bash_snippet(true).contains("--embed"));
+    }
+
+    #[test]
+    fn bash_history_regex_parses_real_shapes() {
+        // Exercise the exact bash regex against standard, *-modified, leading-space,
+        // and multi-step pipeline `history 1` output formats.
+        let script = r#"
+re='^[[:space:]]*([0-9]+)[[:space:]\*][[:space:]](.*)$'
+check() {
+    local line="$1" exp_num="$2" exp_cmd="$3"
+    [[ "$line" =~ $re ]] || exit 1
+    [[ "${BASH_REMATCH[1]}" == "$exp_num" ]] || exit 2
+    [[ "${BASH_REMATCH[2]}" == "$exp_cmd" ]] || exit 3
+}
+check "  123  echo one | grep one" "123" "echo one | grep one"
+check "  124* cargo test && echo ok" "124" "cargo test && echo ok"
+check "    5   leading space cmd" "5" " leading space cmd"
+check "99999  ls -la" "99999" "ls -la"
+"#;
+        let status = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(script)
+            .status()
+            .expect("bash should be available");
+        assert!(
+            status.success(),
+            "bash history regex check failed: {status}"
+        );
     }
 }

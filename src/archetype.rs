@@ -23,7 +23,7 @@ use std::collections::HashMap;
 // Single source of truth for classification thresholds (shared with `display::print_archetype_explain`).
 pub const MIN_CMDS: i64 = 3;
 pub const DEBUGGING_FAILURE_RATE: f64 = 0.35;
-pub const BURST_MAX_GAP_MS: f64 = 2_000.0;
+pub const BURST_MAX_GAP_MS: f64 = 2_500.0;
 pub const BURST_MIN_CMDS: i64 = 5;
 /// Fixed reference cardinality for normalized Shannon entropy: log2(16) = 4.0 bits.
 pub const ENTROPY_REF_TOOLS: f64 = 16.0;
