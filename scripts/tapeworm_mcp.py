@@ -2,15 +2,16 @@
 """
 Read-only MCP server for the tapeworm history database.
 
-Opens the SQLite DB in read-only URI mode and enforces single-statement SELECT-only
-queries, so no MCP client (including Claude Code) can mutate or delete history records.
+Opens the SQLite DB in read-only URI mode, enforces single-statement SELECT-only
+queries, and applies a defence-in-depth credential scrubber on returned cell values
+so legacy unredacted secrets are not leaked to LLM providers.
 
-Usage (after `pip install mcp`):
+Usage (after `pip install -r scripts/requirements.txt`):
     python tapeworm_mcp.py [--db PATH]
 
 Add to Claude Code:
     claude mcp add tapeworm-history --transport stdio -- \\
-        python /path/to/scripts/tapeworm_mcp.py
+        python /absolute/path/to/scripts/tapeworm_mcp.py
 """
 
 from __future__ import annotations
@@ -68,14 +69,49 @@ _SQL_LEX = re.compile(
     r"|(?P<block_comment>/\*[\s\S]*?\*/)"
 )
 
+# Defence-in-depth output scrubber for confidentiality (M2): catches legacy
+# unredacted credentials before cells are sent to an LLM client.
+_SCRUB_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    # URL userinfo: scheme://user:pass@host
+    (re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://[^/\s:@\"']+:)(?:[^/\s@\"']+)@"), r"\1<REDACTED>@"),
+    # -u / --user user:pass
+    (re.compile(r"((?:--user(?:info)?|-u)(?:=|\s+)['\"]?[^:\s\"']+:)[^'\"\s]+"), r"\1<REDACTED>"),
+    # Sensitive HTTP headers (Authorization / Proxy-Authorization / X-Api-Key / Cookie)
+    (
+        re.compile(
+            r"((?:authorization|proxy-authorization)\s*:\s*(?:(?:bearer|basic|token|digest)\s+)?)[^'\"\r\n]+",
+            re.IGNORECASE,
+        ),
+        r"\1<REDACTED>",
+    ),
+    (
+        re.compile(r"((?:x-api-key|x-auth-token|cookie|set-cookie)\s*:\s*)[^'\"\r\n]+", re.IGNORECASE),
+        r"\1<REDACTED>",
+    ),
+    # Known high-specificity token prefixes & JWTs
+    (
+        re.compile(
+            r"\b(?:sk-ant-[A-Za-z0-9_-]{13,}|sk-proj-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{21,}"
+            r"|github_pat_[A-Za-z0-9_]{13,}|gh[pousr]_[A-Za-z0-9]{16,}"
+            r"|xox[bpars]-[A-Za-z0-9-]{11,}|glpat-[A-Za-z0-9_-]{10,}|AIza[A-Za-z0-9_-]{28,}"
+            r"|(?:AKIA|ASIA)[A-Z0-9]{16}"
+            r"|eyJ[A-Za-z0-9_-]{7,}\.eyJ[A-Za-z0-9_-]{7,}\.[A-Za-z0-9_-]{10,})\b"
+        ),
+        "<REDACTED>",
+    ),
+]
+
+
+def _scrub_cell(value: Any) -> str:
+    s = str(value)
+    for pattern, repl in _SCRUB_PATTERNS:
+        s = pattern.sub(repl, s)
+    return s
+
 
 def _strip_literals_and_comments(sql: str) -> str:
-    """Replace string literals with `''` and SQL comments with spaces in one pass.
+    """Replace string literals with `''` and SQL comments with spaces in one pass."""
 
-    Scanning in a single pass ensures that a single quote inside a `--` comment
-    cannot mask subsequent SQL statements, and `--` inside a string literal is
-    not mistaken for a comment.
-    """
     def _repl(match: re.Match[str]) -> str:
         if match.group("str") is not None:
             return "''"
@@ -90,7 +126,6 @@ def _validate_select(sql: str) -> str | None:
     if not cleaned:
         return "Only SELECT (and CTEs starting with WITH ... SELECT) are permitted."
 
-    # Allow a single optional trailing semicolon, reject stacked statements
     body = cleaned[:-1].rstrip() if cleaned.endswith(";") else cleaned
     if ";" in body:
         return "Multiple SQL statements are not permitted."
@@ -112,19 +147,23 @@ def _clamp_limit(raw: Any, default: int = 20, maximum: int = 200) -> int:
     return max(1, min(val, maximum))
 
 
-def _fmt_rows(description, rows, *, truncated: bool = False) -> str:
+def _fmt_rows(description, rows, *, truncated: bool = False, scrub: bool = True) -> str:
     if not rows:
         return "(no rows)"
     cols = [d[0] for d in description]
+    rendered = [
+        [_scrub_cell(r[i]) if scrub else str(r[i]) for i in range(len(cols))]
+        for r in rows
+    ]
     col_widths = [
-        max(len(c), max((len(str(r[i])) for r in rows), default=0))
+        max(len(c), max((len(row[i]) for row in rendered), default=0))
         for i, c in enumerate(cols)
     ]
     sep = "-+-".join("-" * w for w in col_widths)
     header = " | ".join(c.ljust(col_widths[i]) for i, c in enumerate(cols))
     body = "\n".join(
-        " | ".join(str(r[i]).ljust(col_widths[i]) for i, _ in enumerate(cols))
-        for r in rows
+        " | ".join(row[i].ljust(col_widths[i]) for i in range(len(cols)))
+        for row in rendered
     )
     if truncated:
         note = f"\n({len(rows)} rows — truncated at {MAX_ROWS})"
@@ -234,8 +273,8 @@ def build_server(db_path: Path):
                 name="query",
                 description=(
                     "Run a read-only SQL SELECT query against the tapeworm shell history database. "
-                    f"Results are capped at {MAX_ROWS} rows. Only SELECT statements are permitted — "
-                    "no INSERT, UPDATE, DELETE, DROP, or other mutations."
+                    f"Results are capped at {MAX_ROWS} rows and scrubbed for credential shapes. "
+                    "Only SELECT statements are permitted — no mutations."
                 ),
                 inputSchema={
                     "type": "object",

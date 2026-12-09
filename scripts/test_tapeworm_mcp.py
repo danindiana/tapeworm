@@ -1,6 +1,6 @@
 """
-Tests for validation, formatting, CLI arg parsing, and read-only SQLite execution
-in tapeworm_mcp.py. Runs without the optional `mcp` runtime installed.
+Tests for validation, formatting, output scrubbing, CLI arg parsing, and read-only
+SQLite execution in tapeworm_mcp.py. Runs without the optional `mcp` runtime installed.
 """
 
 import sqlite3
@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 
-# Ensure scripts/ is on the path so the import below works from any cwd.
 sys.path.insert(0, str(Path(__file__).parent))
 
 from tapeworm_mcp import (
@@ -20,13 +19,9 @@ from tapeworm_mcp import (
     _db_path,
     _execute_tool,
     _fmt_rows,
+    _scrub_cell,
     _validate_select,
 )
-
-
-# ---------------------------------------------------------------------------
-# _validate_select — happy path
-# ---------------------------------------------------------------------------
 
 
 class TestValidateSelectAccepted:
@@ -83,11 +78,6 @@ class TestValidateSelectAccepted:
         assert _validate_select(sql) is None
 
 
-# ---------------------------------------------------------------------------
-# _validate_select — write/admin/injection operations must all be blocked
-# ---------------------------------------------------------------------------
-
-
 class TestValidateSelectRejected:
     def _assert_blocked(self, sql: str):
         result = _validate_select(sql)
@@ -126,15 +116,8 @@ class TestValidateSelectRejected:
         self._assert_blocked("SELECT * FROM commands; UPDATE commands SET command='x'")
 
     def test_quote_in_comment_cannot_hide_drop(self):
-        # Previously, a quote inside a -- comment caused naive literal stripping
-        # to swallow the subsequent DROP TABLE statement.
         sql = "SELECT 1 -- '\n; DROP TABLE commands -- '"
         self._assert_blocked(sql)
-
-
-# ---------------------------------------------------------------------------
-# _SAFE_IDENT, _db_path, _clamp_limit, _fmt_rows
-# ---------------------------------------------------------------------------
 
 
 class TestSafeIdent:
@@ -153,7 +136,6 @@ class TestHelpers:
         assert _db_path(["--db", "/tmp/custom.db"]) == Path("/tmp/custom.db")
 
     def test_db_path_trailing_flag_does_not_crash_with_index_error(self):
-        # argparse exits cleanly with SystemExit rather than raising an unhandled IndexError
         with pytest.raises(SystemExit):
             _db_path(["--db"])
 
@@ -174,15 +156,16 @@ class TestHelpers:
         trunc = _fmt_rows([("id",)], [(1,)], truncated=True)
         assert f"truncated at {MAX_ROWS}" in trunc
 
-
-# ---------------------------------------------------------------------------
-# End-to-end tool execution against a real temp SQLite DB
-# ---------------------------------------------------------------------------
+    def test_scrub_cell_redacts_legacy_plaintext_secrets(self):
+        assert "hunter2" not in _scrub_cell("rtsp://admin:hunter2@192.168.1.64:554/stream")
+        assert "hunter2" not in _scrub_cell('curl -u "admin:hunter2" https://api.x')
+        assert "mysecret" not in _scrub_cell('curl -H "Authorization: Bearer mysecret" https://api.x')
+        assert "ghp_" not in _scrub_cell("echo ghp_1234567890abcdefghij1234567890")
+        assert _scrub_cell("cargo build --release") == "cargo build --release"
 
 
 @pytest.fixture
 def sample_db(tmp_path: Path) -> Path:
-    # Include a `#` in filename to verify SQLite URI percent-encoding works
     db_file = tmp_path / "history#test.db"
     conn = sqlite3.connect(db_file)
     conn.executescript(
@@ -199,7 +182,7 @@ def sample_db(tmp_path: Path) -> Path:
         VALUES
             ('2026-03-26T10:00:00Z', 0, 12, '/tmp', 'ls -la'),
             ('2026-03-26T10:01:00Z', 1, 45, '/tmp', 'cargo build'),
-            ('2026-03-26T10:02:00Z', 0, 30, '/tmp', 'echo --limit test');
+            ('2026-03-26T10:02:00Z', 0, 30, '/tmp', 'curl -u admin:legacysecret https://cam.local');
         """
     )
     conn.commit()
@@ -232,6 +215,11 @@ class TestExecuteTool:
         )
         assert "cargo build" in out
         assert "(1 rows)" in out
+
+    def test_legacy_secret_scrubbed_on_output(self, sample_db: Path):
+        out = _execute_tool(sample_db, "recent_commands", {"limit": 5})
+        assert "legacysecret" not in out
+        assert "admin:<REDACTED>" in out
 
     def test_query_bad_bind_params_handled_gracefully(self, sample_db: Path):
         out = _execute_tool(

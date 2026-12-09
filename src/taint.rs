@@ -34,42 +34,28 @@ enum TaintBehavior {
 fn tool_behavior(tool: &str) -> TaintBehavior {
     match tool {
         // Passthrough — output is a transformation or subset of input
-        "cat" | "grep" | "egrep" | "fgrep" | "rg" | "ripgrep" |
-        "head" | "tail" | "sort" | "uniq" | "tee" |
-        "less" | "more" | "most" |
-        "cut" | "tr" | "sed" | "awk" | "gawk" | "mawk" |
-        "jq" | "yq" | "xmlstarlet" | "xml" |
-        "python" | "python3" | "perl" | "ruby" | "node" | "nodejs" |
-        "sh" | "bash" | "zsh" | "dash" | "fish" |
-        "strings" | "column" | "fmt" | "fold" | "expand" | "unexpand" |
-        "rev" | "tac" | "paste" | "join" | "comm" |
-        "base64" | "xxd" | "od" | "hexdump" |
-        "gzip" | "gunzip" | "zcat" | "zgrep" |
-        "bzip2" | "bunzip2" | "xz" | "unxz" | "lz4" | "zstd" |
-        "pv" | "mbuffer" | "buffer" |
-        "openssl" | "gpg" | "gpg2" |
-        "iconv" | "uni2ascii" |
-        "tput" => TaintBehavior::Passthrough,
+        "cat" | "grep" | "egrep" | "fgrep" | "rg" | "ripgrep" | "head" | "tail" | "sort"
+        | "uniq" | "tee" | "less" | "more" | "most" | "cut" | "tr" | "sed" | "awk" | "gawk"
+        | "mawk" | "jq" | "yq" | "xmlstarlet" | "xml" | "python" | "python3" | "perl" | "ruby"
+        | "node" | "nodejs" | "sh" | "bash" | "zsh" | "dash" | "fish" | "strings" | "column"
+        | "fmt" | "fold" | "expand" | "unexpand" | "rev" | "tac" | "paste" | "join" | "comm"
+        | "base64" | "xxd" | "od" | "hexdump" | "gzip" | "gunzip" | "zcat" | "zgrep" | "bzip2"
+        | "bunzip2" | "xz" | "unxz" | "lz4" | "zstd" | "pv" | "mbuffer" | "buffer" | "openssl"
+        | "gpg" | "gpg2" | "iconv" | "uni2ascii" | "tput" => TaintBehavior::Passthrough,
 
         // Discard — output is about the data, not the data itself
-        "wc" |
-        "md5sum" | "sha1sum" | "sha224sum" | "sha256sum" |
-        "sha384sum" | "sha512sum" | "b2sum" | "cksum" | "sum" |
-        "diff" | "cmp" | "sdiff" | "wdiff" |
-        "stat" | "file" | "du" => TaintBehavior::Discard,
+        "wc" | "md5sum" | "sha1sum" | "sha224sum" | "sha256sum" | "sha384sum" | "sha512sum"
+        | "b2sum" | "cksum" | "sum" | "diff" | "cmp" | "sdiff" | "wdiff" | "stat" | "file"
+        | "du" => TaintBehavior::Discard,
 
         // Network sinks — consume stdin/args, send to external endpoint, stdout = response
-        "curl" | "wget" | "http" | "httpie" | "fetch" | "aria2c" |
-        "nc" | "netcat" | "ncat" | "socat" |
-        "ssh" | "scp" | "sftp" | "ftp" | "ftps" |
-        "telnet" | "rsh" | "rlogin" | "rcp" |
-        "mysql" | "psql" | "sqlite3" | "redis-cli" | "mongo" | "mongosh" |
-        "influx" | "clickhouse-client" |
-        "mail" | "sendmail" | "mutt" | "msmtp" | "swaks" |
-        "s3cmd" | "aws" | "gsutil" | "az" |
-        "slack" | "notify-send" => TaintBehavior::NetworkSink,
+        "curl" | "wget" | "http" | "httpie" | "fetch" | "aria2c" | "nc" | "netcat" | "ncat"
+        | "socat" | "ssh" | "scp" | "sftp" | "ftp" | "ftps" | "telnet" | "rsh" | "rlogin"
+        | "rcp" | "mysql" | "psql" | "sqlite3" | "redis-cli" | "mongo" | "mongosh" | "influx"
+        | "clickhouse-client" | "mail" | "sendmail" | "mutt" | "msmtp" | "swaks" | "s3cmd"
+        | "aws" | "gsutil" | "az" | "slack" | "notify-send" => TaintBehavior::NetworkSink,
 
-        // File sinks — write to disk; stdout is empty or filename (tee handled in display)
+        // File sinks — write to disk; stdout is empty or filename
         "dd" | "cp" | "mv" | "install" | "rsync" => TaintBehavior::FileSink,
 
         // Process sinks — spawn subprocesses with data as arguments
@@ -120,43 +106,42 @@ impl TaintLabel {
 
     pub fn as_str(&self) -> &'static str {
         match self {
-            TaintLabel::Clean         => "CLEAN",
+            TaintLabel::Clean => "CLEAN",
             TaintLabel::CredentialUse => "CREDENTIAL-USE",
-            TaintLabel::TaintSource   => "TAINT-SOURCE",
-            TaintLabel::Propagated    => "PROPAGATED",
-            TaintLabel::NetworkSink   => "NETWORK-SINK",
-            TaintLabel::FileSink      => "FILE-SINK",
-            TaintLabel::ProcessSink   => "PROCESS-SINK",
-            TaintLabel::Discarded     => "DISCARDED",
-            TaintLabel::ResponseSink  => "RESPONSE-SINK",
+            TaintLabel::TaintSource => "TAINT-SOURCE",
+            TaintLabel::Propagated => "PROPAGATED",
+            TaintLabel::NetworkSink => "NETWORK-SINK",
+            TaintLabel::FileSink => "FILE-SINK",
+            TaintLabel::ProcessSink => "PROCESS-SINK",
+            TaintLabel::Discarded => "DISCARDED",
+            TaintLabel::ResponseSink => "RESPONSE-SINK",
         }
     }
 }
 
 pub struct AnnotatedStep {
     pub step_index: i64,
-    pub tool:       String,
-    pub raw:        String,
-    #[allow(dead_code)]
-    pub connector:  String,
-    pub label:      TaintLabel,
+    pub tool: String,
+    pub raw: String,
+    pub connector: String,
+    pub label: TaintLabel,
 }
 
 pub struct TaintedPipeline {
-    pub command_text:  String,
+    pub command_text: String,
     pub timestamp_iso: String,
-    pub steps:         Vec<AnnotatedStep>,
+    pub steps: Vec<AnnotatedStep>,
 }
 
 /// A raw row returned from the database query (one step per row, joined with command).
 pub struct StepRow {
-    pub command_id:    i64,
-    pub command_text:  String,
+    pub command_id: i64,
+    pub command_text: String,
     pub timestamp_iso: String,
-    pub step_index:    i64,
-    pub tool:          String,
-    pub raw:           String,
-    pub connector:     String,
+    pub step_index: i64,
+    pub tool: String,
+    pub raw: String,
+    pub connector: String,
 }
 
 /// Returns true if `raw` contains an unquoted shell output redirection (`>` or `>>`)
@@ -177,12 +162,10 @@ fn has_file_redirect(raw: &str) -> bool {
                 if chars.peek() == Some(&'>') {
                     chars.next();
                 }
-                // Ignore fd duplication like `>&2` / `2>&1`
                 if chars.peek() == Some(&'&') {
                     chars.next();
                     continue;
                 }
-                // Extract redirect target token
                 while matches!(chars.peek(), Some(' ' | '\t')) {
                     chars.next();
                 }
@@ -204,15 +187,74 @@ fn has_file_redirect(raw: &str) -> bool {
     false
 }
 
-/// Returns true if `raw` contains an output-file flag for curl/wget (`-o`, `-O`, `--output`).
-fn has_output_flag(raw: &str) -> bool {
-    raw.split_ascii_whitespace().any(|tok| {
-        tok == "-o"
-            || tok == "-O"
-            || tok == "--output"
-            || tok.starts_with("--output=")
-            || (tok.len() > 2 && (tok.starts_with("-o") || tok.starts_with("-O")))
-    })
+/// Returns true if `raw` passes a tool-specific output-file flag.
+fn has_output_flag(tool: &str, raw: &str) -> bool {
+    let mut toks = raw.split_ascii_whitespace().peekable();
+    // Skip argv[0]
+    toks.next();
+    while let Some(tok) = toks.next() {
+        match tool {
+            "curl" => {
+                if tok == "-o" || tok == "--output" {
+                    if let Some(arg) = toks.peek() {
+                        if *arg != "-" && *arg != "/dev/null" {
+                            return true;
+                        }
+                    }
+                } else if tok == "-O" || tok == "--remote-name" {
+                    return true;
+                } else if let Some(val) = tok.strip_prefix("--output=") {
+                    if !val.is_empty() && val != "-" && val != "/dev/null" {
+                        return true;
+                    }
+                }
+            }
+            "wget" => {
+                if tok == "-O" || tok == "--output-document" {
+                    if let Some(arg) = toks.peek() {
+                        if *arg != "-" && *arg != "/dev/null" {
+                            return true;
+                        }
+                    }
+                } else if let Some(val) = tok.strip_prefix("--output-document=") {
+                    if !val.is_empty() && val != "-" && val != "/dev/null" {
+                        return true;
+                    }
+                }
+            }
+            "openssl" => {
+                if tok == "-out" {
+                    if let Some(arg) = toks.peek() {
+                        if *arg != "-" && *arg != "/dev/null" {
+                            return true;
+                        }
+                    }
+                }
+            }
+            "gpg" | "gpg2" => {
+                if tok == "-o" || tok == "--output" {
+                    if let Some(arg) = toks.peek() {
+                        if *arg != "-" && *arg != "/dev/null" {
+                            return true;
+                        }
+                    }
+                } else if let Some(val) = tok.strip_prefix("--output=") {
+                    if !val.is_empty() && val != "-" && val != "/dev/null" {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Returns true if `tee` has at least one non-`/dev/null` file argument.
+fn tee_writes_file(raw: &str) -> bool {
+    raw.split_ascii_whitespace()
+        .skip(1)
+        .any(|tok| !tok.starts_with('-') && tok != "/dev/null")
 }
 
 /// Returns true if this step writes its stdin/output to a file on disk.
@@ -222,7 +264,7 @@ fn is_response_writer(tool: &str, raw: &str) -> bool {
     }
     match tool_behavior(tool) {
         TaintBehavior::FileSink => true,
-        _ => tool == "tee" || (matches!(tool, "curl" | "wget") && has_output_flag(raw)),
+        _ => (tool == "tee" && tee_writes_file(raw)) || has_output_flag(tool, raw),
     }
 }
 
@@ -245,22 +287,24 @@ fn annotate(steps: &[StepRow]) -> Vec<TaintLabel> {
         } else if stdin_tainted {
             match behavior {
                 TaintBehavior::Passthrough => {
-                    if has_file_redirect(&step.raw) {
+                    if is_response_writer(&step.tool, &step.raw) {
                         TaintLabel::FileSink
                     } else {
                         TaintLabel::Propagated
                     }
                 }
-                TaintBehavior::Discard     => TaintLabel::Discarded,
+                TaintBehavior::Discard => TaintLabel::Discarded,
                 TaintBehavior::NetworkSink => TaintLabel::NetworkSink,
-                TaintBehavior::FileSink    => TaintLabel::FileSink,
+                TaintBehavior::FileSink => TaintLabel::FileSink,
                 TaintBehavior::ProcessSink => TaintLabel::ProcessSink,
             }
         } else {
             TaintLabel::Clean
         };
 
-        let stdout_tainted = matches!(label, TaintLabel::TaintSource | TaintLabel::Propagated);
+        // `tee` writes to disk (FileSink) AND mirrors stdin to stdout, so taint keeps flowing.
+        let stdout_tainted = matches!(label, TaintLabel::TaintSource | TaintLabel::Propagated)
+            || (label == TaintLabel::FileSink && step.tool == "tee");
         stdin_tainted = stdout_tainted && step.connector == "|";
 
         labels.push(label);
@@ -290,10 +334,10 @@ pub fn build_tainted_pipelines(rows: Vec<StepRow>) -> Vec<TaintedPipeline> {
             .zip(labels.iter())
             .map(|(row, label)| AnnotatedStep {
                 step_index: row.step_index,
-                tool:       row.tool.clone(),
-                raw:        row.raw.clone(),
-                connector:  row.connector.clone(),
-                label:      label.clone(),
+                tool: row.tool.clone(),
+                raw: row.raw.clone(),
+                connector: row.connector.clone(),
+                label: label.clone(),
             })
             .collect();
 
@@ -325,7 +369,7 @@ pub fn build_tainted_pipelines(rows: Vec<StepRow>) -> Vec<TaintedPipeline> {
 
         if steps.iter().any(|s| s.label != TaintLabel::Clean) {
             pipelines.push(TaintedPipeline {
-                command_text:  group[0].command_text.clone(),
+                command_text: group[0].command_text.clone(),
                 timestamp_iso: group[0].timestamp_iso.clone(),
                 steps,
             });
@@ -345,13 +389,13 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, (tool, raw, connector))| StepRow {
-                command_id:    1,
-                command_text:  String::new(),
+                command_id: 1,
+                command_text: String::new(),
                 timestamp_iso: String::new(),
-                step_index:    i as i64,
-                tool:          tool.to_string(),
-                raw:           raw.to_string(),
-                connector:     connector.to_string(),
+                step_index: i as i64,
+                tool: tool.to_string(),
+                raw: raw.to_string(),
+                connector: connector.to_string(),
             })
             .collect()
     }
@@ -379,19 +423,23 @@ mod tests {
     #[test]
     fn curl_credential_does_not_propagate() {
         let ls = labels(&[
-            ("curl", "curl --token <REDACTED> https://api.example.com", "|"),
-            ("jq",   "jq .",                                             ""),
+            (
+                "curl",
+                "curl --token <REDACTED> https://api.example.com",
+                "|",
+            ),
+            ("jq", "jq .", ""),
         ]);
         assert_eq!(ls[0], TaintLabel::CredentialUse);
         assert_eq!(ls[1], TaintLabel::Clean);
-        assert!(!ls[0].is_warning(), "standalone CredentialUse is not a sink reached");
+        assert!(!ls[0].is_warning());
     }
 
     #[test]
     fn mysql_credential_does_not_propagate() {
         let ls = labels(&[
             ("mysql", "mysql -p <REDACTED> -e 'SELECT 1'", "|"),
-            ("grep",  "grep 1",                             ""),
+            ("grep", "grep 1", ""),
         ]);
         assert_eq!(ls[0], TaintLabel::CredentialUse);
         assert_eq!(ls[1], TaintLabel::Clean);
@@ -400,9 +448,9 @@ mod tests {
     #[test]
     fn echo_secret_propagates() {
         let ls = labels(&[
-            ("echo",   "echo <REDACTED>",       "|"),
-            ("base64", "base64",                 "|"),
-            ("curl",   "curl -d @- http://host", ""),
+            ("echo", "echo <REDACTED>", "|"),
+            ("base64", "base64", "|"),
+            ("curl", "curl -d @- http://host", ""),
         ]);
         assert_eq!(ls[0], TaintLabel::TaintSource);
         assert_eq!(ls[1], TaintLabel::Propagated);
@@ -414,7 +462,7 @@ mod tests {
     fn grep_secret_pattern_propagates() {
         let ls = labels(&[
             ("grep", "grep <REDACTED> logfile", "|"),
-            ("head", "head",                     ""),
+            ("head", "head", ""),
         ]);
         assert_eq!(ls[0], TaintLabel::TaintSource);
         assert_eq!(ls[1], TaintLabel::Propagated);
@@ -424,8 +472,8 @@ mod tests {
     fn wc_discards_taint() {
         let ls = labels(&[
             ("echo", "echo <REDACTED>", "|"),
-            ("wc",   "wc -c",           "|"),
-            ("grep", "grep .",           ""),
+            ("wc", "wc -c", "|"),
+            ("grep", "grep .", ""),
         ]);
         assert_eq!(ls[0], TaintLabel::TaintSource);
         assert_eq!(ls[1], TaintLabel::Discarded);
@@ -436,7 +484,7 @@ mod tests {
     fn and_connector_does_not_propagate() {
         let ls = labels(&[
             ("echo", "echo <REDACTED>", "&&"),
-            ("cat",  "cat /etc/passwd",  ""),
+            ("cat", "cat /etc/passwd", ""),
         ]);
         assert_eq!(ls[0], TaintLabel::TaintSource);
         assert_eq!(ls[1], TaintLabel::Clean);
@@ -444,10 +492,7 @@ mod tests {
 
     #[test]
     fn semicolon_does_not_propagate() {
-        let ls = labels(&[
-            ("echo", "echo <REDACTED>", ";"),
-            ("ls",   "ls",               ""),
-        ]);
+        let ls = labels(&[("echo", "echo <REDACTED>", ";"), ("ls", "ls", "")]);
         assert_eq!(ls[0], TaintLabel::TaintSource);
         assert_eq!(ls[1], TaintLabel::Clean);
     }
@@ -455,9 +500,9 @@ mod tests {
     #[test]
     fn multi_hop_propagation() {
         let ls = labels(&[
-            ("echo", "echo <REDACTED>",      "|"),
-            ("sed",  "sed s/x/y/",            "|"),
-            ("awk",  "awk '{print}'",          "|"),
+            ("echo", "echo <REDACTED>", "|"),
+            ("sed", "sed s/x/y/", "|"),
+            ("awk", "awk '{print}'", "|"),
             ("curl", "curl -d @- http://host", ""),
         ]);
         assert_eq!(ls[0], TaintLabel::TaintSource);
@@ -467,22 +512,38 @@ mod tests {
     }
 
     #[test]
-    fn tee_propagates_and_file_write_flagged_in_display() {
+    fn tee_is_file_sink_and_still_propagates_downstream() {
         let ls = labels(&[
             ("echo", "echo <REDACTED>", "|"),
-            ("tee",  "tee /tmp/out.txt", "|"),
-            ("grep", "grep .",            ""),
+            ("tee", "tee /tmp/out.txt", "|"),
+            ("grep", "grep .", ""),
         ]);
         assert_eq!(ls[0], TaintLabel::TaintSource);
-        assert_eq!(ls[1], TaintLabel::Propagated);
+        assert_eq!(ls[1], TaintLabel::FileSink);
+        assert!(ls[1].is_warning());
         assert_eq!(ls[2], TaintLabel::Propagated);
+    }
+
+    #[test]
+    fn openssl_out_and_gpg_o_are_file_sinks() {
+        let ls1 = labels(&[
+            ("echo", "echo <REDACTED>", "|"),
+            ("openssl", "openssl enc -aes-256-cbc -out /tmp/s.enc", ""),
+        ]);
+        assert_eq!(ls1[1], TaintLabel::FileSink);
+
+        let ls2 = labels(&[
+            ("echo", "echo <REDACTED>", "|"),
+            ("gpg", "gpg -c -o /tmp/s.gpg", ""),
+        ]);
+        assert_eq!(ls2[1], TaintLabel::FileSink);
     }
 
     #[test]
     fn redirect_from_tainted_stdin_is_file_sink() {
         let ls = labels(&[
-            ("echo", "echo <REDACTED>",     "|"),
-            ("cat",  "cat > /tmp/leak.txt", ""),
+            ("echo", "echo <REDACTED>", "|"),
+            ("cat", "cat > /tmp/leak.txt", ""),
         ]);
         assert_eq!(ls[0], TaintLabel::TaintSource);
         assert_eq!(ls[1], TaintLabel::FileSink);
@@ -491,7 +552,7 @@ mod tests {
     #[test]
     fn dev_null_redirect_is_not_file_sink() {
         let ls = labels(&[
-            ("echo", "echo <REDACTED>",        "|"),
+            ("echo", "echo <REDACTED>", "|"),
             ("grep", "grep foo >/dev/null 2>&1", ""),
         ]);
         assert_eq!(ls[1], TaintLabel::Propagated);
@@ -500,9 +561,13 @@ mod tests {
     #[test]
     fn tee_after_credential_use_is_response_sink() {
         let ls = full_labels(&[
-            ("curl", "curl --token <REDACTED> https://api.example.com", "|"),
-            ("jq",   "jq .result",                                       "|"),
-            ("tee",  "tee /tmp/out.json",                                 ""),
+            (
+                "curl",
+                "curl --token <REDACTED> https://api.example.com",
+                "|",
+            ),
+            ("jq", "jq .result", "|"),
+            ("tee", "tee /tmp/out.json", ""),
         ]);
         assert_eq!(ls[0], TaintLabel::CredentialUse);
         assert_eq!(ls[1], TaintLabel::Clean);
@@ -513,8 +578,12 @@ mod tests {
     #[test]
     fn redirect_after_credential_use_is_response_sink() {
         let ls = full_labels(&[
-            ("curl", "curl --token <REDACTED> https://api.example.com", "|"),
-            ("jq",   "jq .result > /tmp/out.json",                       ""),
+            (
+                "curl",
+                "curl --token <REDACTED> https://api.example.com",
+                "|",
+            ),
+            ("jq", "jq .result > /tmp/out.json", ""),
         ]);
         assert_eq!(ls[0], TaintLabel::CredentialUse);
         assert_eq!(ls[1], TaintLabel::ResponseSink);
@@ -523,9 +592,13 @@ mod tests {
     #[test]
     fn discard_breaks_response_sink_chain() {
         let ls = full_labels(&[
-            ("curl", "curl --token <REDACTED> https://api.example.com", "|"),
-            ("wc",   "wc -l",                                            "|"),
-            ("tee",  "tee /tmp/count.txt",                                ""),
+            (
+                "curl",
+                "curl --token <REDACTED> https://api.example.com",
+                "|",
+            ),
+            ("wc", "wc -l", "|"),
+            ("tee", "tee /tmp/count.txt", ""),
         ]);
         assert_eq!(ls[0], TaintLabel::CredentialUse);
         assert_eq!(ls[1], TaintLabel::Clean);
@@ -535,8 +608,12 @@ mod tests {
     #[test]
     fn direct_tee_after_credential_use() {
         let ls = full_labels(&[
-            ("curl", "curl --token <REDACTED> https://api.example.com", "|"),
-            ("tee",  "tee /tmp/out.json",                                 ""),
+            (
+                "curl",
+                "curl --token <REDACTED> https://api.example.com",
+                "|",
+            ),
+            ("tee", "tee /tmp/out.json", ""),
         ]);
         assert_eq!(ls[0], TaintLabel::CredentialUse);
         assert_eq!(ls[1], TaintLabel::ResponseSink);
@@ -546,7 +623,7 @@ mod tests {
     fn and_separated_file_write_is_not_response_sink() {
         let ls = full_labels(&[
             ("curl", "curl --token <REDACTED> https://api", "&&"),
-            ("cp",   "cp /tmp/existing /tmp/copy",           ""),
+            ("cp", "cp /tmp/existing /tmp/copy", ""),
         ]);
         assert_eq!(ls[0], TaintLabel::CredentialUse);
         assert_eq!(ls[1], TaintLabel::Clean);
@@ -554,9 +631,7 @@ mod tests {
 
     #[test]
     fn wget_output_flag_is_response_sink() {
-        let ls = full_labels(&[
-            ("wget", "wget --password <REDACTED> -O /tmp/data.xml", ""),
-        ]);
+        let ls = full_labels(&[("wget", "wget --password <REDACTED> -O /tmp/data.xml", "")]);
         assert_eq!(ls[0], TaintLabel::CredentialUse);
     }
 
@@ -564,7 +639,7 @@ mod tests {
     fn dd_after_credential_use_is_response_sink() {
         let ls = full_labels(&[
             ("curl", "curl --token <REDACTED> https://api/binary", "|"),
-            ("dd",   "dd of=/tmp/dump.bin",                         ""),
+            ("dd", "dd of=/tmp/dump.bin", ""),
         ]);
         assert_eq!(ls[0], TaintLabel::CredentialUse);
         assert_eq!(ls[1], TaintLabel::ResponseSink);
@@ -574,8 +649,8 @@ mod tests {
     fn clean_pipeline() {
         let ls = labels(&[
             ("grep", "grep foo bar.txt", "|"),
-            ("sort", "sort",              "|"),
-            ("uniq", "uniq -c",           ""),
+            ("sort", "sort", "|"),
+            ("uniq", "uniq -c", ""),
         ]);
         assert!(ls.iter().all(|l| *l == TaintLabel::Clean));
     }

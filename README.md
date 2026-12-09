@@ -55,7 +55,7 @@ Unlike `~/.zsh_history`, tapeworm gives you a queryable, non-lossy, security-awa
 
 ## Installation
 
-Requires Rust (stable, 2021 edition or later).
+Requires Rust 1.88 or later (`edition = "2021"`).
 
 ```bash
 git clone https://github.com/danindiana/tapeworm
@@ -93,21 +93,25 @@ Start a new shell session. Recording begins immediately.
 | `record --cmd CMD --cwd DIR --exit N --duration N --gap N --session S [--embed]` | Write one record (called by hooks) |
 | `log [-l N] [--since DURATION] [--today] [--session ID] [--failures]` | Recent command history |
 | `search PATTERN [-l N] [--since DURATION] [--today]` | Substring search |
-| `export [--format json\|csv]` | Dump all records to stdout |
-| `stats` | Top commands + hourly activity chart |
+| `export [--format json\|csv] [--since DURATION] [--today] [--session ID]` | Dump matching records to stdout (streaming) |
+| `stats [--since DURATION] [--today] [--session ID]` | Top commands + hourly activity chart |
 | `tools [-l N]` | Top tools by pipeline-step frequency |
 | `pipes [-l N]` | Top pipeline patterns and pipe bigrams |
 | `graph [--dot] [--min-weight N] [--edge-type all\|pipe\|seq] [-l N]` | Tool transition graph |
-| `taint [--all]` | Forward taint analysis: credential flow through pipelines |
+| `taint [--all] [-l N] [--since DURATION] [--today]` | Forward taint analysis: credential flow through pipelines |
+| `forget PATTERN [--dry-run]` | Securely delete matching rows (`secure_delete=ON` + `VACUUM`) |
+| `prune --before DURATION [--dry-run]` | Retention cleanup for old commands (`secure_delete=ON` + `VACUUM`) |
+| `rescan-redaction [--dry-run]` | Re-apply current redaction rules to stored history + drop stale embeddings |
+| `vacuum` | Overwrite freed pages (`secure_delete=ON`) and compact DB |
 | `session list [-l N]` | Recent sessions with summary stats |
 | `session show SESSION_ID` | Full timeline for one session (with gap column) |
 | `session failures [-l N]` | Failure chains: failed command → next command pairs |
 | `session archetype [-l N] [--explain SESSION_ID]` | Classify sessions by behavioral archetype; `--explain` shows decision path for one session |
-| `embed [--model MODEL] [--url URL] [-l N]` | Generate Ollama embeddings |
+| `embed [--model MODEL] [--url URL] [-l N] [--batch-size N]` | Generate Ollama embeddings (batched `/api/embed`) |
 | `semantic QUERY [-l N] [--model MODEL] [--url URL]` | Natural language similarity search |
 | `config` | Show config path and values |
-| `config validate` | Validate config file and show migration ledger |
-| `db-path` | Print path to the SQLite database |
+| `config validate` | Validate config file (rejects unknown keys) and show migration ledger |
+| `db-path` | Print path to the SQLite database (override via `--db-path` or `$TAPEWORM_DB`) |
 
 ### Common examples
 
@@ -167,17 +171,24 @@ tapeworm scrubs credential-like values before storing any command. The tokenizer
 | Flag + space + value | `mysql -p s3cr3t` | `mysql -p <REDACTED>` |
 | Flag=value | `curl --token=abc` | `curl --token=<REDACTED>` |
 | Concatenated short flag | `mysql -ps3cr3t` | `mysql -p<REDACTED>` |
+| URL userinfo | `rtsp://admin:pw@host:554/s` | `rtsp://admin:<REDACTED>@host:554/s` |
+| `user:pass` flag (`-u`/`--user`) | `curl -u admin:pw https://api.x` | `curl -u admin:<REDACTED> https://api.x` |
+| Sensitive HTTP header (`-H`) | `curl -H "Authorization: Bearer tok"` | `curl -H "Authorization: Bearer <REDACTED>"` |
 | Env-var assignment | `API_KEY=xyz ./deploy.sh` | `API_KEY=<REDACTED> ./deploy.sh` |
 | `$()` subshell value | `curl --token $(cat /tmp/tok)` | `curl --token <REDACTED>` |
 | Backtick substitution | `curl --token \`cat /tmp/tok\`` | `curl --token <REDACTED>` |
+| Known token prefixes / JWTs | `ghp_…`, `sk-ant-…`, `AKIA…`, `eyJ…` | `<REDACTED>` |
 
-Covered flags: `--password`, `--passwd`, `--pass`, `-p`, `--token`, `--secret`, `--secret-key`, `--secret-access-key`, `--api-key`, `--apikey`, `--auth`, `--auth-token`, `--bearer`, `--private-key`, `--signing-key`, `--access-key`, `--access-key-id`, `--client-secret`.
+Covered long flags: `--password`, `--passwd`, `--pass`, `--passphrase`, `--pwd`, `--token`, `--session-token`, `--refresh-token`, `--jwt`, `--credential`, `--credentials`, `--secret`, `--secret-key`, `--secret-access-key`, `--api-key`, `--apikey`, `--auth`, `--auth-token`, `--bearer`, `--private-key`, `--signing-key`, `--access-key`, `--access-key-id`, `--client-secret`.
 
 Env-var substrings: `PASSWORD`, `PASSWD`, `SECRET`, `TOKEN`, `API_KEY`, `APIKEY`, `AUTH`, `BEARER`, `PRIVATE_KEY`, `ACCESS_KEY`, `SIGNING_KEY`, `CLIENT_SECRET`.
 
-**Known limitation:** `-p` is overloaded — `ssh -p 22 user@host` becomes `ssh -p <REDACTED> user@host`. tapeworm errs toward redaction. Uppercase `-P` (e.g. `scp -P 2222`, `xargs -P 4`) is matched case-sensitively and is not redacted.
+**Context-sensitive `-p`:** `-p` (standalone and concatenated) is only redacted for password-accepting tools (`mysql`, `mysqldump`, `psql`, `mongo`, `redis-cli`, `smbclient`, `7z`, `zip`, `unzip`, etc.) so `mkdir -p`, `find -print`, `docker run -p`, `cp -pr`, `git log -p`, and `ssh -p` are preserved verbatim.
 
-**Shell-side mitigation:** prefix a command with a space (the shell hooks skip leading-space commands automatically, matching `HISTIGNORE=" *"` / `setopt HIST_IGNORE_SPACE`), or use `read -rs TOKEN` to avoid secrets appearing on the command line at all.
+**Shell-side & privacy controls:**
+- Prefix a command with a space (shell hooks skip leading-space commands automatically, matching `HISTIGNORE=" *"` / `setopt HIST_IGNORE_SPACE`), or set `TAPEWORM_DISABLE=1` to pause recording in a shell.
+- Configure `[privacy]` `exclude_paths` / `exclude_patterns` in `config.toml` to never record commands in sensitive directories.
+- Remediate historical entries at any time with `tapeworm rescan-redaction --dry-run`, `tapeworm forget <pattern> --dry-run`, or `tapeworm prune --before 90d`.
 
 ---
 
@@ -434,6 +445,10 @@ auto_embed = false
 
 [display]
 log_limit = 50
+
+[privacy]
+exclude_paths = []     # e.g. ["~/secrets"]
+exclude_patterns = []  # e.g. ["vault login"]
 ```
 
 ---
@@ -487,7 +502,7 @@ Schema migrations are tracked in a `schema_versions` ledger table (version, appl
 tapeworm config validate
 ```
 
-Current versions: v1 = base schema, v2 = `gap_ms` column, v3 = composite indexes for failure chains and pipeline self-joins.
+Current versions: v1 = base schema, v2 = `gap_ms` column, v3 = composite indexes for failure chains and pipeline self-joins, v4 = re-parse `pipeline_steps` without shell grammar keywords. The database directory and files are restricted to `0700`/`0600` on Unix.
 
 **Direct SQL access:**
 ```bash
@@ -530,15 +545,17 @@ claude mcp add ollama-rawveg \
   -- npx -y ollama-mcp
 
 # Read-only tapeworm history MCP
-pip install mcp
-claude mcp add tapeworm-history --transport stdio -- python scripts/tapeworm_mcp.py
+pip install -r scripts/requirements.txt
+claude mcp add tapeworm-history --transport stdio -- python /absolute/path/to/tapeworm/scripts/tapeworm_mcp.py
 
 claude mcp list
 # ollama-rawveg:     ✓ Connected
 # tapeworm-history:  ✓ Connected
 ```
 
-With these active, Claude Code can query your shell history in natural language, cross-reference it with code you're editing, and run embedding operations — all through the MCP tool interface. The history server is physically read-only at the SQLite driver level.
+With these active, Claude Code can query your shell history in natural language, cross-reference it with code you're editing, and run embedding operations — all through the MCP tool interface. The history server is physically read-only at the SQLite driver level and applies an output credential scrubber as defence in depth.
+
+> **Privacy note:** Enabling `tapeworm-history` exposes queried shell history rows to your configured LLM provider. Run `tapeworm rescan-redaction` first if migrating from an older database.
 
 ---
 

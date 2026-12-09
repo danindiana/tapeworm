@@ -1,4 +1,4 @@
-//! Ollama HTTP client for generating text embeddings.
+//! Ollama HTTP client for generating text embeddings (single and batched).
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -6,6 +6,8 @@ use std::time::Duration;
 
 pub const DEFAULT_MODEL: &str = "nomic-embed-text";
 pub const DEFAULT_URL: &str = "http://localhost:11434";
+/// Default batch size for `/api/embed` array requests.
+pub const DEFAULT_BATCH_SIZE: usize = 64;
 
 pub struct OllamaClient {
     base_url: String,
@@ -13,11 +15,11 @@ pub struct OllamaClient {
     agent: ureq::Agent,
 }
 
-/// POST /api/embed request body (newer Ollama batch endpoint)
+/// POST /api/embed request body (Ollama accepts a string array for batched embedding).
 #[derive(Serialize)]
-struct EmbedRequest<'a> {
+struct EmbedBatchRequest<'a> {
     model: &'a str,
-    input: &'a str,
+    input: &'a [String],
 }
 
 /// POST /api/embed response
@@ -32,16 +34,21 @@ impl OllamaClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             model: model.to_string(),
             agent: ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(60))
+                .timeout(Duration::from_secs(120))
                 .build(),
         }
     }
 
-    /// Generate an embedding for a single text string.
-    /// Returns a `Vec<f32>` whose length depends on the model (`nomic-embed-text`: 768 dims).
-    pub fn embed(&self, text: &str) -> Result<Vec<f32>> {
+    /// Generate embeddings for a batch of texts in a single HTTP round-trip.
+    pub fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(vec![]);
+        }
         let url = format!("{}/api/embed", self.base_url);
-        let body = EmbedRequest { model: &self.model, input: text };
+        let body = EmbedBatchRequest {
+            model: &self.model,
+            input: texts,
+        };
 
         let resp: EmbedResponse = self
             .agent
@@ -51,7 +58,20 @@ impl OllamaClient {
             .into_json()
             .context("deserializing Ollama embed response")?;
 
-        resp.embeddings
+        if resp.embeddings.len() != texts.len() {
+            return Err(anyhow!(
+                "Ollama returned {} embeddings for batch of {}",
+                resp.embeddings.len(),
+                texts.len()
+            ));
+        }
+        Ok(resp.embeddings)
+    }
+
+    /// Generate an embedding for a single text string.
+    pub fn embed(&self, text: &str) -> Result<Vec<f32>> {
+        let batch = self.embed_batch(&[text.to_string()])?;
+        batch
             .into_iter()
             .next()
             .ok_or_else(|| anyhow!("Ollama returned empty embeddings array"))
@@ -76,7 +96,6 @@ impl OllamaClient {
             .into_json()
             .context("deserializing Ollama /api/tags response")?;
 
-        // Match on exact name or `<model>:<tag>` prefix (e.g. "nomic-embed-text:latest")
         let prefix = format!("{}:", self.model);
         let found = resp
             .models
@@ -95,8 +114,6 @@ impl OllamaClient {
 }
 
 /// Build the text that gets embedded for a command record.
-/// Including CWD gives the model project context so that
-/// `"cargo build"` in `~/tapeworm` vs `~/other-project` are distinguishable.
 pub fn embed_text(command: &str, cwd: &str) -> String {
     format!("shell command: {} | directory: {}", command, cwd)
 }

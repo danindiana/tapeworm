@@ -1,18 +1,24 @@
 //! User configuration loaded from `<config_dir>/tapeworm/config.toml`.
 //! All fields are optional — missing keys fall back to compiled-in defaults.
+//! Unknown fields are rejected so `tapeworm config validate` catches typos.
+
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
     pub ollama: OllamaConfig,
     #[serde(default)]
     pub display: DisplayConfig,
+    #[serde(default)]
+    pub privacy: PrivacyConfig,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OllamaConfig {
     #[serde(default = "default_ollama_url")]
     pub url: String,
@@ -24,14 +30,71 @@ pub struct OllamaConfig {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DisplayConfig {
     #[serde(default = "default_log_limit")]
     pub log_limit: usize,
 }
 
-fn default_ollama_url() -> String { crate::embed::DEFAULT_URL.to_string() }
-fn default_ollama_model() -> String { crate::embed::DEFAULT_MODEL.to_string() }
-fn default_log_limit() -> usize { 50 }
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivacyConfig {
+    /// Directory prefixes whose commands are never recorded (supports leading `~/`).
+    #[serde(default)]
+    pub exclude_paths: Vec<String>,
+    /// Case-sensitive substrings: commands containing any of these are never recorded.
+    #[serde(default)]
+    pub exclude_patterns: Vec<String>,
+}
+
+impl PrivacyConfig {
+    /// Returns true if a command run in `cwd` should be skipped based on privacy rules.
+    pub fn should_exclude(&self, cmd: &str, cwd: &str) -> bool {
+        let home = dirs::home_dir()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let cwd_path = Path::new(cwd);
+
+        for raw_dir in &self.exclude_paths {
+            let trimmed = raw_dir.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+                if !home.is_empty() {
+                    format!("{home}/{rest}")
+                } else {
+                    trimmed.to_string()
+                }
+            } else if trimmed == "~" && !home.is_empty() {
+                home.clone()
+            } else {
+                trimmed.to_string()
+            };
+            if cwd_path.starts_with(Path::new(&expanded)) {
+                return true;
+            }
+        }
+
+        for pat in &self.exclude_patterns {
+            if !pat.is_empty() && cmd.contains(pat.as_str()) {
+                return true;
+            }
+        }
+
+        false
+    }
+}
+
+fn default_ollama_url() -> String {
+    crate::embed::DEFAULT_URL.to_string()
+}
+fn default_ollama_model() -> String {
+    crate::embed::DEFAULT_MODEL.to_string()
+}
+fn default_log_limit() -> usize {
+    50
+}
 
 impl Default for OllamaConfig {
     fn default() -> Self {
@@ -45,7 +108,9 @@ impl Default for OllamaConfig {
 
 impl Default for DisplayConfig {
     fn default() -> Self {
-        Self { log_limit: default_log_limit() }
+        Self {
+            log_limit: default_log_limit(),
+        }
     }
 }
 
@@ -68,7 +133,11 @@ pub fn load() -> Config {
     match toml::from_str::<Config>(&text) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("tapeworm: warning: could not parse config at {}: {}", path.display(), e);
+            eprintln!(
+                "tapeworm: warning: could not parse config at {}: {}",
+                path.display(),
+                e
+            );
             Config::default()
         }
     }
@@ -76,18 +145,31 @@ pub fn load() -> Config {
 
 /// Severity of a validation issue.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Severity { Error, Warning }
+pub enum Severity {
+    Error,
+    Warning,
+}
 
 /// A single validation issue with its severity and message.
 #[derive(Debug, Clone)]
 pub struct Issue {
     pub severity: Severity,
-    pub message:  String,
+    pub message: String,
 }
 
 impl Issue {
-    fn err(msg: impl Into<String>)  -> Self { Self { severity: Severity::Error,   message: msg.into() } }
-    fn warn(msg: impl Into<String>) -> Self { Self { severity: Severity::Warning, message: msg.into() } }
+    fn err(msg: impl Into<String>) -> Self {
+        Self {
+            severity: Severity::Error,
+            message: msg.into(),
+        }
+    }
+    fn warn(msg: impl Into<String>) -> Self {
+        Self {
+            severity: Severity::Warning,
+            message: msg.into(),
+        }
+    }
 }
 
 /// Validate a loaded config and return any issues found.
@@ -101,10 +183,14 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
         issues.push(Issue::err("ollama.url is empty"));
     } else if !url.starts_with("http://") && !url.starts_with("https://") {
         issues.push(Issue::err(format!(
-            "ollama.url does not start with http:// or https://: {:?}", url
+            "ollama.url does not start with http:// or https://: {:?}",
+            url
         )));
     } else if url.contains(char::is_whitespace) {
-        issues.push(Issue::err(format!("ollama.url contains whitespace: {:?}", url)));
+        issues.push(Issue::err(format!(
+            "ollama.url contains whitespace: {:?}",
+            url
+        )));
     }
 
     // ollama.model must be non-empty
@@ -114,12 +200,28 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
 
     // display.log_limit: 0 would silently show nothing
     if cfg.display.log_limit == 0 {
-        issues.push(Issue::err("display.log_limit is 0 — `tapeworm log` would show no output"));
+        issues.push(Issue::err(
+            "display.log_limit is 0 — `tapeworm log` would show no output",
+        ));
     } else if cfg.display.log_limit > 10_000 {
         issues.push(Issue::warn(format!(
             "display.log_limit is {} — very large default may be slow on big histories",
             cfg.display.log_limit
         )));
+    }
+
+    if cfg
+        .privacy
+        .exclude_paths
+        .iter()
+        .any(|p| p.trim().is_empty())
+    {
+        issues.push(Issue::warn("privacy.exclude_paths contains an empty entry"));
+    }
+    if cfg.privacy.exclude_patterns.iter().any(|p| p.is_empty()) {
+        issues.push(Issue::warn(
+            "privacy.exclude_patterns contains an empty entry",
+        ));
     }
 
     issues
@@ -146,6 +248,12 @@ auto_embed = false
 
 [display]
 log_limit = 50
+
+[privacy]
+# Directory prefixes whose commands are never recorded (supports ~/...).
+exclude_paths = []
+# Substrings: commands containing any entry are never recorded.
+exclude_patterns = []
 "#;
     std::fs::write(&path, default_text)?;
     Ok(path)
@@ -155,11 +263,13 @@ log_limit = 50
 mod tests {
     use super::*;
 
-    fn valid() -> Config { Config::default() }
+    fn valid() -> Config {
+        Config::default()
+    }
 
     #[test]
     fn default_config_is_valid() {
-        assert!(validate(&valid()).is_empty(), "default config should have no issues");
+        assert!(validate(&valid()).is_empty());
     }
 
     #[test]
@@ -174,10 +284,9 @@ mod tests {
         let mut cfg = valid();
         cfg.ollama.url = String::new();
         let issues = validate(&cfg);
-        assert!(
-            issues.iter().any(|i| i.severity == Severity::Error && i.message.contains("url")),
-            "expected url error, got: {:?}", issues
-        );
+        assert!(issues
+            .iter()
+            .any(|i| i.severity == Severity::Error && i.message.contains("url")));
     }
 
     #[test]
@@ -186,10 +295,7 @@ mod tests {
             let mut cfg = valid();
             cfg.ollama.url = bad.to_string();
             let issues = validate(&cfg);
-            assert!(
-                issues.iter().any(|i| i.severity == Severity::Error),
-                "expected error for url {:?}, got: {:?}", bad, issues
-            );
+            assert!(issues.iter().any(|i| i.severity == Severity::Error));
         }
     }
 
@@ -198,10 +304,9 @@ mod tests {
         let mut cfg = valid();
         cfg.ollama.url = "http://local host:11434".to_string();
         let issues = validate(&cfg);
-        assert!(
-            issues.iter().any(|i| i.severity == Severity::Error && i.message.contains("whitespace")),
-            "expected whitespace error, got: {:?}", issues
-        );
+        assert!(issues
+            .iter()
+            .any(|i| i.severity == Severity::Error && i.message.contains("whitespace")));
     }
 
     #[test]
@@ -209,10 +314,9 @@ mod tests {
         let mut cfg = valid();
         cfg.ollama.model = String::new();
         let issues = validate(&cfg);
-        assert!(
-            issues.iter().any(|i| i.severity == Severity::Error && i.message.contains("model")),
-            "expected model error, got: {:?}", issues
-        );
+        assert!(issues
+            .iter()
+            .any(|i| i.severity == Severity::Error && i.message.contains("model")));
     }
 
     #[test]
@@ -228,10 +332,7 @@ mod tests {
         let mut cfg = valid();
         cfg.display.log_limit = 0;
         let issues = validate(&cfg);
-        assert!(
-            issues.iter().any(|i| i.severity == Severity::Error),
-            "expected error for log_limit=0"
-        );
+        assert!(issues.iter().any(|i| i.severity == Severity::Error));
     }
 
     #[test]
@@ -239,25 +340,40 @@ mod tests {
         let mut cfg = valid();
         cfg.display.log_limit = 50_000;
         let issues = validate(&cfg);
-        assert!(
-            issues.iter().any(|i| i.severity == Severity::Warning),
-            "expected warning for large log_limit"
-        );
-        assert!(
-            !issues.iter().any(|i| i.severity == Severity::Error),
-            "large log_limit should be a warning, not an error"
-        );
+        assert!(issues.iter().any(|i| i.severity == Severity::Warning));
+        assert!(!issues.iter().any(|i| i.severity == Severity::Error));
     }
 
     #[test]
     fn multiple_issues_all_reported() {
         let mut cfg = valid();
-        cfg.ollama.url   = "not-a-url".to_string();
+        cfg.ollama.url = "not-a-url".to_string();
         cfg.ollama.model = String::new();
         cfg.display.log_limit = 0;
         let issues = validate(&cfg);
-        // All three fields are broken — expect at least 3 errors
-        let error_count = issues.iter().filter(|i| i.severity == Severity::Error).count();
-        assert!(error_count >= 3, "expected ≥3 errors, got {}: {:?}", error_count, issues);
+        let error_count = issues
+            .iter()
+            .filter(|i| i.severity == Severity::Error)
+            .count();
+        assert!(error_count >= 3);
+    }
+
+    #[test]
+    fn unknown_fields_rejected() {
+        assert!(toml::from_str::<Config>("[olama]\nurl = \"http://localhost:11434\"").is_err());
+        assert!(toml::from_str::<Config>("[ollama]\nauto_embeded = true").is_err());
+    }
+
+    #[test]
+    fn privacy_exclusions_respect_path_boundary_and_patterns() {
+        let p = PrivacyConfig {
+            exclude_paths: vec!["/tmp/secrets".to_string()],
+            exclude_patterns: vec!["vault login".to_string()],
+        };
+        assert!(p.should_exclude("ls", "/tmp/secrets"));
+        assert!(p.should_exclude("ls", "/tmp/secrets/sub"));
+        assert!(!p.should_exclude("ls", "/tmp/secrets2"));
+        assert!(p.should_exclude("vault login -method=oidc", "/home/user"));
+        assert!(!p.should_exclude("cargo test", "/home/user"));
     }
 }

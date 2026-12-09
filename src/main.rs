@@ -15,8 +15,10 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use colored::Colorize;
 use record::{CommandRecord, RecordInput};
+use std::collections::HashMap;
 use std::env;
 use std::io::{self, BufWriter, Write};
+use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
@@ -25,6 +27,10 @@ use std::io::{self, BufWriter, Write};
     version
 )]
 struct Cli {
+    /// Override path to the SQLite database file (also via $TAPEWORM_DB)
+    #[arg(long, global = true)]
+    db_path: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -96,14 +102,33 @@ enum Commands {
         today: bool,
     },
 
-    /// Export all records to stdout
+    /// Export records to stdout (optionally filtered by time or session)
     Export {
         #[arg(long, default_value = "json", value_parser = ["json", "csv"])]
         format: String,
+        /// Restrict export to commands since duration ago: 30s, 30m, 2h, 1d, 1w
+        #[arg(long)]
+        since: Option<String>,
+        /// Restrict export to commands since midnight today
+        #[arg(long)]
+        today: bool,
+        /// Restrict export to a specific session ID (or unique prefix)
+        #[arg(long)]
+        session: Option<String>,
     },
 
     /// Show usage statistics and activity charts
-    Stats,
+    Stats {
+        /// Restrict stats to commands since duration ago: 30s, 30m, 2h, 1d, 1w
+        #[arg(long)]
+        since: Option<String>,
+        /// Restrict stats to commands since midnight today
+        #[arg(long)]
+        today: bool,
+        /// Restrict stats to a specific session ID (or unique prefix)
+        #[arg(long)]
+        session: Option<String>,
+    },
 
     /// Session intelligence: list sessions, show timeline, failure chains
     Session {
@@ -139,7 +164,7 @@ enum Commands {
         limit: usize,
     },
 
-    /// Generate Ollama embeddings for unprocessed commands
+    /// Generate Ollama embeddings for unprocessed commands (batched)
     Embed {
         /// Ollama embedding model
         #[arg(long)]
@@ -150,6 +175,9 @@ enum Commands {
         /// Max commands to embed in this run (0 = all pending)
         #[arg(short, long, default_value_t = 0)]
         limit: usize,
+        /// Batch size per /api/embed request
+        #[arg(long, default_value_t = embed::DEFAULT_BATCH_SIZE)]
+        batch_size: usize,
     },
 
     /// Semantic similarity search using stored embeddings
@@ -172,7 +200,45 @@ enum Commands {
         /// Also show clean (untainted) steps in the output
         #[arg(long)]
         all: bool,
+        /// Max tainted pipelines to display (0 = all)
+        #[arg(short, long, default_value_t = 50)]
+        limit: usize,
+        /// Restrict to commands since duration ago: 30s, 30m, 2h, 1d, 1w
+        #[arg(long)]
+        since: Option<String>,
+        /// Restrict to commands since midnight today
+        #[arg(long)]
+        today: bool,
     },
+
+    /// Securely delete commands matching a substring (with cascade + VACUUM)
+    Forget {
+        /// Substring pattern to match against recorded commands
+        pattern: String,
+        /// Show matching rows without deleting anything
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Delete commands older than a retention window (with cascade + VACUUM)
+    Prune {
+        /// Delete commands older than this duration (e.g. 90d, 12w)
+        #[arg(long)]
+        before: String,
+        /// Report how many rows would be deleted without deleting
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Re-apply current redaction rules to stored history rows (and drop stale embeddings)
+    RescanRedaction {
+        /// Preview which rows would be scrubbed without modifying the database
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Overwrite freed SQLite pages (secure_delete) and compact the database file
+    Vacuum,
 
     /// Show active configuration path and values, or validate the config file
     Config {
@@ -254,6 +320,7 @@ fn load_single_session_classification(
 fn main() -> Result<()> {
     let cfg = config::load();
     let cli = Cli::parse();
+    let db_override = cli.db_path.as_deref();
 
     match cli.command {
         Commands::Init { shell, auto_embed } => {
@@ -269,7 +336,21 @@ fn main() -> Result<()> {
             println!("{}", uuid::Uuid::new_v4());
         }
 
-        Commands::Record { cmd, cwd, exit, duration, gap, session, embed: do_embed } => {
+        Commands::Record {
+            cmd,
+            cwd,
+            exit,
+            duration,
+            gap,
+            session,
+            embed: do_embed,
+        } => {
+            if env::var("TAPEWORM_DISABLE").as_deref() == Ok("1")
+                || cfg.privacy.should_exclude(&cmd, &cwd)
+            {
+                return Ok(());
+            }
+
             let shell_name = env::var("TAPEWORM_SHELL").unwrap_or_else(|_| {
                 env::var("SHELL")
                     .unwrap_or_default()
@@ -296,7 +377,7 @@ fn main() -> Result<()> {
                 session_id: session,
             });
             let steps = parse::parse_pipeline(&r.command);
-            let mut conn = db::open()?;
+            let mut conn = db::open(db_override)?;
             let command_id = db::insert_with_steps(&mut conn, &r, &steps)?;
 
             // Inline embedding — silently skip on any error so the hook never breaks
@@ -309,8 +390,14 @@ fn main() -> Result<()> {
             }
         }
 
-        Commands::Log { limit, since, today, session, failures } => {
-            let conn = db::open()?;
+        Commands::Log {
+            limit,
+            since,
+            today,
+            session,
+            failures,
+        } => {
+            let conn = db::open(db_override)?;
             let lim = limit.unwrap_or(cfg.display.log_limit);
             let since_unix = resolve_since(since.as_deref(), today)?;
 
@@ -339,8 +426,13 @@ fn main() -> Result<()> {
             display::print_log(&records);
         }
 
-        Commands::Search { pattern, limit, since, today } => {
-            let conn = db::open()?;
+        Commands::Search {
+            pattern,
+            limit,
+            since,
+            today,
+        } => {
+            let conn = db::open(db_override)?;
             let since_unix = resolve_since(since.as_deref(), today)?;
             let records = db::query_commands(
                 &conn,
@@ -356,25 +448,71 @@ fn main() -> Result<()> {
             display::print_log(&records);
         }
 
-        Commands::Export { format } => {
-            let conn = db::open()?;
+        Commands::Export {
+            format,
+            since,
+            today,
+            session,
+        } => {
+            let conn = db::open(db_override)?;
+            let since_unix = resolve_since(since.as_deref(), today)?;
+            let resolved_sid = match session.as_deref() {
+                Some(prefix) => match db::resolve_session_id(&conn, prefix)? {
+                    Some(full) => Some(full),
+                    None => {
+                        if format == "json" {
+                            println!("[]");
+                        }
+                        return Ok(());
+                    }
+                },
+                None => None,
+            };
+            let filter = db::CommandFilter {
+                session_id: resolved_sid.as_deref(),
+                since_unix,
+                ascending: true,
+                ..Default::default()
+            };
             match format.as_str() {
-                "csv" => export_csv(&conn)?,
-                _ => export_json(&conn)?,
+                "csv" => export_csv(&conn, &filter)?,
+                _ => export_json(&conn, &filter)?,
             }
         }
 
-        Commands::Stats => {
-            let conn = db::open()?;
-            let total = db::total_count(&conn)?;
-            let avg_ms = db::avg_duration(&conn)?;
-            let top = db::top_commands(&conn, 20)?;
-            let hourly = db::hourly_distribution(&conn)?;
-            display::print_stats(total, avg_ms, &top, &hourly);
+        Commands::Stats {
+            since,
+            today,
+            session,
+        } => {
+            let conn = db::open(db_override)?;
+            let since_unix = resolve_since(since.as_deref(), today)?;
+            let resolved_sid = match session.as_deref() {
+                Some(prefix) => match db::resolve_session_id(&conn, prefix)? {
+                    Some(full) => Some(full),
+                    None => {
+                        display::print_stats(0, 0.0, &[], &[]);
+                        return Ok(());
+                    }
+                },
+                None => None,
+            };
+            let filter = db::CommandFilter {
+                session_id: resolved_sid.as_deref(),
+                since_unix,
+                ..Default::default()
+            };
+            let summary = db::stats_summary(&conn, &filter, 20)?;
+            display::print_stats(
+                summary.total,
+                summary.avg_ms,
+                &summary.top_commands,
+                &summary.hourly,
+            );
         }
 
         Commands::Session { action } => {
-            let conn = db::open()?;
+            let conn = db::open(db_override)?;
             match action {
                 SessionCmd::List { limit } => {
                     let sessions = db::list_sessions(&conn, limit)?;
@@ -418,7 +556,8 @@ fn main() -> Result<()> {
                         display::print_archetype_explain(&features, &classification);
                     } else {
                         const BASELINE_CAP: usize = 500;
-                        let all_raw = db::session_raw_stats(&conn, BASELINE_CAP)?;
+                        let fetch_limit = limit.max(BASELINE_CAP);
+                        let all_raw = db::session_raw_stats(&conn, fetch_limit)?;
                         let all_sids: Vec<&str> =
                             all_raw.iter().map(|s| s.session_id.as_str()).collect();
                         let tool_map = db::session_tool_freqs(&conn, &all_sids)?;
@@ -433,7 +572,8 @@ fn main() -> Result<()> {
                             })
                             .collect();
 
-                        let baseline = archetype::compute_baseline(&all_pairs);
+                        let baseline_slice = &all_pairs[..BASELINE_CAP.min(all_pairs.len())];
+                        let baseline = archetype::compute_baseline(baseline_slice);
                         let display_pairs = &all_pairs[..limit.min(all_pairs.len())];
                         display::print_archetypes(display_pairs, baseline.as_ref());
                     }
@@ -442,20 +582,25 @@ fn main() -> Result<()> {
         }
 
         Commands::Tools { limit } => {
-            let conn = db::open()?;
+            let conn = db::open(db_override)?;
             let tools = db::top_tools(&conn, limit)?;
             display::print_tools(&tools);
         }
 
         Commands::Pipes { limit } => {
-            let conn = db::open()?;
+            let conn = db::open(db_override)?;
             let patterns = db::top_pipelines(&conn, limit)?;
             let bigrams = db::top_bigrams(&conn, limit)?;
             display::print_pipes(&patterns, &bigrams);
         }
 
-        Commands::Graph { min_weight, dot, edge_type, limit } => {
-            let conn = db::open()?;
+        Commands::Graph {
+            min_weight,
+            dot,
+            edge_type,
+            limit,
+        } => {
+            let conn = db::open(db_override)?;
             let edges = db::tool_transitions(&conn, &edge_type, min_weight, limit)?;
             if dot {
                 display::print_dot(&edges);
@@ -464,34 +609,50 @@ fn main() -> Result<()> {
             }
         }
 
-        Commands::Embed { model, url, limit } => {
+        Commands::Embed {
+            model,
+            url,
+            limit,
+            batch_size,
+        } => {
             let model = model.unwrap_or(cfg.ollama.model.clone());
             let url = url.unwrap_or(cfg.ollama.url.clone());
+            let batch_size = batch_size.max(1);
             let client = embed::OllamaClient::new(&url, &model);
             client.check_model().context("checking embedding model")?;
 
-            let conn = db::open()?;
+            let conn = db::open(db_override)?;
             let pending = db::get_unembedded(&conn, &model, limit)?;
             let total = pending.len();
             if total == 0 {
                 println!("All commands already embedded for model '{model}'.");
             } else {
-                println!("Embedding {total} commands with {model} …");
+                println!("Embedding {total} commands with {model} (batch size {batch_size}) …");
                 let mut done = 0usize;
                 let mut errors = 0usize;
-                for (command_id, command, cwd) in &pending {
-                    let text = embed::embed_text(command, cwd);
-                    match client.embed(&text) {
-                        Ok(vec) => {
-                            db::insert_embedding(&conn, *command_id, &model, &vec)?;
-                            done += 1;
+                for chunk in pending.chunks(batch_size) {
+                    let texts: Vec<String> = chunk
+                        .iter()
+                        .map(|(_, cmd, cwd)| embed::embed_text(cmd, cwd))
+                        .collect();
+                    match client.embed_batch(&texts) {
+                        Ok(vecs) => {
+                            for ((command_id, _, _), vec) in chunk.iter().zip(vecs.iter()) {
+                                match db::insert_embedding(&conn, *command_id, &model, vec) {
+                                    Ok(()) => done += 1,
+                                    Err(e) => {
+                                        errors += 1;
+                                        eprintln!(
+                                            "\r  [{done}/{total}] DB error saving cmd {command_id}: {e}"
+                                        );
+                                    }
+                                }
+                            }
                             eprint!("\r  {done}/{total} embedded");
                         }
                         Err(e) => {
-                            errors += 1;
-                            eprintln!(
-                                "\r  [{done}/{total}] error embedding cmd {command_id}: {e}"
-                            );
+                            errors += chunk.len();
+                            eprintln!("\r  [{done}/{total}] batch embed error: {e}");
                         }
                     }
                 }
@@ -499,7 +660,12 @@ fn main() -> Result<()> {
             }
         }
 
-        Commands::Semantic { query, limit, url, model } => {
+        Commands::Semantic {
+            query,
+            limit,
+            url,
+            model,
+        } => {
             let model = model.unwrap_or(cfg.ollama.model.clone());
             let url = url.unwrap_or(cfg.ollama.url.clone());
             let client = embed::OllamaClient::new(&url, &model);
@@ -507,7 +673,7 @@ fn main() -> Result<()> {
                 .embed(&query)
                 .context("embedding query — is Ollama running and model available?")?;
 
-            let conn = db::open()?;
+            let conn = db::open(db_override)?;
             let corpus = db::get_all_embeddings(&conn, &model)?;
             if corpus.is_empty() {
                 bail!(
@@ -517,20 +683,108 @@ fn main() -> Result<()> {
 
             let matches = semantic::top_k_similar(&query_vec, &corpus, limit);
             let ids: Vec<i64> = matches.iter().map(|(id, _)| *id).collect();
+            let rank: HashMap<i64, usize> =
+                ids.iter().enumerate().map(|(idx, &id)| (id, idx)).collect();
             let mut records = db::get_commands_by_ids(&conn, &ids)?;
             records.sort_by_key(|r| {
-                ids.iter()
-                    .position(|id| Some(*id) == r.id)
+                r.id.and_then(|id| rank.get(&id).copied())
                     .unwrap_or(usize::MAX)
             });
             display::print_semantic_results(&records, &matches);
         }
 
-        Commands::Taint { all } => {
-            let conn = db::open()?;
-            let rows = db::tainted_step_rows(&conn)?;
+        Commands::Taint {
+            all,
+            limit,
+            since,
+            today,
+        } => {
+            let conn = db::open(db_override)?;
+            let since_unix = resolve_since(since.as_deref(), today)?;
+            let lim = if limit == 0 { None } else { Some(limit) };
+            let rows = db::tainted_step_rows(&conn, since_unix, lim)?;
             let pipelines = taint::build_tainted_pipelines(rows);
             display::print_taint(&pipelines, all);
+        }
+
+        Commands::Forget { pattern, dry_run } => {
+            let mut conn = db::open(db_override)?;
+            let matched = db::forget_matching(&mut conn, &pattern, dry_run)?;
+            if matched.is_empty() {
+                println!("{}", "No matching commands found.".yellow());
+            } else if dry_run {
+                println!(
+                    "{} {} command(s) would be deleted (dry-run):",
+                    "⚠".yellow(),
+                    matched.len()
+                );
+                display::print_log(&matched[..matched.len().min(50)]);
+                if matched.len() > 50 {
+                    println!("  … and {} more", matched.len() - 50);
+                }
+            } else {
+                println!(
+                    "{} Deleted {} command(s) (with secure_delete + VACUUM).",
+                    "✓".green(),
+                    matched.len()
+                );
+            }
+        }
+
+        Commands::Prune { before, dry_run } => {
+            let cutoff = timefilter::since_unix(&before).context("parsing --before duration")?;
+            let mut conn = db::open(db_override)?;
+            let count = db::prune_before(&mut conn, cutoff, dry_run)?;
+            if dry_run {
+                println!(
+                    "{} {count} command(s) older than {before} would be deleted (dry-run).",
+                    "⚠".yellow()
+                );
+            } else {
+                println!(
+                    "{} Pruned {count} command(s) older than {before} (with secure_delete + VACUUM).",
+                    "✓".green()
+                );
+            }
+        }
+
+        Commands::RescanRedaction { dry_run } => {
+            let mut conn = db::open(db_override)?;
+            let changes = db::rescan_redaction(&mut conn, dry_run)?;
+            if changes.is_empty() {
+                println!(
+                    "{} No stored commands needed additional redaction.",
+                    "✓".green()
+                );
+            } else if dry_run {
+                println!(
+                    "{} {} command(s) would be scrubbed (dry-run):",
+                    "⚠".yellow(),
+                    changes.len()
+                );
+                for (id, _old, new_cmd) in changes.iter().take(30) {
+                    println!("  #{id}: {new_cmd}");
+                }
+                if changes.len() > 30 {
+                    println!("  … and {} more", changes.len() - 30);
+                }
+            } else {
+                println!(
+                    "{} Scrubbed {} command(s), refreshed pipeline_steps, dropped stale embeddings, and ran VACUUM.",
+                    "✓".green(),
+                    changes.len()
+                );
+            }
+        }
+
+        Commands::Vacuum => {
+            let conn = db::open(db_override)?;
+            db::vacuum(&conn)?;
+            println!(
+                "{} Vacuumed {} (with secure_delete=ON).",
+                "✓".green(),
+                db::db_path(db_override).display()
+            );
         }
 
         Commands::Config { action } => match action {
@@ -583,8 +837,8 @@ fn main() -> Result<()> {
 
                 // Read-only migration ledger inspection (never creates DB or runs migrations)
                 println!();
-                println!("DB: {}", db::db_path().display());
-                match db::open_readonly() {
+                println!("DB: {}", db::db_path(db_override).display());
+                match db::open_readonly(db_override) {
                     Ok(None) => println!("  (database does not exist yet)"),
                     Ok(Some(conn)) => match db::schema_versions(&conn) {
                         Ok(versions) if versions.is_empty() => {
@@ -595,7 +849,9 @@ fn main() -> Result<()> {
                                 println!("  {} v{v} applied {ts}", "✓".green());
                             }
                         }
-                        Err(e) => println!("  {} could not read migration ledger: {e}", "⚠".yellow()),
+                        Err(e) => {
+                            println!("  {} could not read migration ledger: {e}", "⚠".yellow())
+                        }
                     },
                     Err(e) => println!("  {} could not open DB read-only: {e}", "⚠".yellow()),
                 }
@@ -607,20 +863,20 @@ fn main() -> Result<()> {
         },
 
         Commands::DbPath => {
-            println!("{}", db::db_path().display());
+            println!("{}", db::db_path(db_override).display());
         }
     }
 
     Ok(())
 }
 
-/// Stream all records as a pretty-printed JSON array without buffering everything in RAM.
-fn export_json(conn: &rusqlite::Connection) -> Result<()> {
+/// Stream matching records as a pretty-printed JSON array without buffering everything in RAM.
+fn export_json(conn: &rusqlite::Connection, filter: &db::CommandFilter<'_>) -> Result<()> {
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
     writeln!(out, "[")?;
     let mut first = true;
-    db::for_each_command(conn, |r| {
+    db::for_each_command(conn, filter, |r| {
         if !first {
             writeln!(out, ",")?;
         }
@@ -642,15 +898,25 @@ fn export_json(conn: &rusqlite::Connection) -> Result<()> {
     Ok(())
 }
 
-/// Stream all records as CSV without buffering everything in RAM.
-fn export_csv(conn: &rusqlite::Connection) -> Result<()> {
+/// Stream matching records as CSV without buffering everything in RAM.
+fn export_csv(conn: &rusqlite::Connection, filter: &db::CommandFilter<'_>) -> Result<()> {
     let stdout = io::stdout();
     let mut wtr = csv::Writer::from_writer(BufWriter::new(stdout.lock()));
     wtr.write_record([
-        "id", "timestamp_unix", "timestamp_iso", "command", "cwd",
-        "exit_code", "duration_ms", "gap_ms", "shell", "user", "hostname", "session_id",
+        "id",
+        "timestamp_unix",
+        "timestamp_iso",
+        "command",
+        "cwd",
+        "exit_code",
+        "duration_ms",
+        "gap_ms",
+        "shell",
+        "user",
+        "hostname",
+        "session_id",
     ])?;
-    db::for_each_command(conn, |r| {
+    db::for_each_command(conn, filter, |r| {
         wtr.write_record([
             r.id.map(|i| i.to_string()).unwrap_or_default(),
             r.timestamp_unix.to_string(),
@@ -694,5 +960,23 @@ mod tests {
     fn cli_rejects_invalid_shell_and_edge_type() {
         assert!(Cli::try_parse_from(["tapeworm", "init", "--shell", "fish"]).is_err());
         assert!(Cli::try_parse_from(["tapeworm", "graph", "--edge-type", "bogus"]).is_err());
+    }
+
+    #[test]
+    fn cli_accepts_global_db_path_and_remediation_commands() {
+        let cli = Cli::try_parse_from([
+            "tapeworm",
+            "--db-path",
+            "/tmp/test.db",
+            "forget",
+            "secret",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert_eq!(cli.db_path.unwrap(), PathBuf::from("/tmp/test.db"));
+        assert!(matches!(
+            cli.command,
+            Commands::Forget { dry_run: true, .. }
+        ));
     }
 }

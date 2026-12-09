@@ -1,21 +1,22 @@
 //! Pipeline step parser and tool name extraction.
 
-/// A single step within a pipeline (one side of a `|`, `|&`, `&&`, `||`, or `;`).
+/// A single step within a pipeline (one side of a `|`, `|&`, `&&`, `||`, `;`, or `&`).
 #[derive(Debug, Clone)]
 pub struct PipelineStep {
     pub index: usize,
-    /// The extracted tool name (argv[0], basename, wrappers stripped).
+    /// The extracted tool name (argv[0], basename, wrappers and shell keywords stripped).
     pub tool: String,
     /// The raw text of this step, trimmed.
     pub raw: String,
-    /// The operator that follows this step: `|`, `&&`, `||`, `;`, or `""` for the last step.
+    /// The operator that follows this step: `|`, `&&`, `||`, `;`, `&`, or `""` for the last step.
     pub connector: String,
 }
 
 /// Split a shell command string into pipeline steps.
 ///
-/// Splits on `|`, `|&`, `&&`, `||`, `;` at the top level only — respects single quotes,
-/// double quotes, backslash escapes, backticks, `(` `)` subshell groupings, and `$(...)` expansions.
+/// Splits on `|`, `|&`, `&&`, `||`, `;`, and bare `&` (background job, not `&>` / `>&`)
+/// at the top level only — respects single quotes, double quotes, backslash escapes,
+/// backticks, `(` `)` subshell groupings, and `$(...)` expansions.
 pub fn parse_pipeline(cmd: &str) -> Vec<PipelineStep> {
     let mut steps: Vec<(String, String)> = Vec::new(); // (raw, connector)
     let mut current = String::new();
@@ -99,9 +100,16 @@ pub fn parse_pipeline(cmd: &str) -> Vec<PipelineStep> {
                     chars.next();
                     flush(&mut steps, &current, "&&");
                     current.clear();
-                } else {
-                    // Bare & (background job or &>) — keep as part of step text
+                } else if chars.peek() == Some(&'>')
+                    || current.ends_with('>')
+                    || current.ends_with('<')
+                {
+                    // Redirection syntax (`&>`, `>&2`, `2>&1`, `<&0`) — part of step text
                     current.push(c);
+                } else {
+                    // Bare `&` background job separator (`sleep 1 & sleep 2` or `cmd &`)
+                    flush(&mut steps, &current, "&");
+                    current.clear();
                 }
             }
 
@@ -118,6 +126,11 @@ pub fn parse_pipeline(cmd: &str) -> Vec<PipelineStep> {
     let raw = current.trim().to_string();
     if !raw.is_empty() {
         steps.push((raw, String::new()));
+    } else if let Some((_, last_conn)) = steps.last_mut() {
+        // Trailing `&` or `;` at end of command line has no following step
+        if last_conn == "&" || last_conn == ";" {
+            last_conn.clear();
+        }
     }
 
     steps
@@ -125,7 +138,12 @@ pub fn parse_pipeline(cmd: &str) -> Vec<PipelineStep> {
         .enumerate()
         .map(|(i, (raw, connector))| {
             let tool = extract_tool(&raw);
-            PipelineStep { index: i, tool, raw, connector }
+            PipelineStep {
+                index: i,
+                tool,
+                raw,
+                connector,
+            }
         })
         .collect()
 }
@@ -136,6 +154,17 @@ fn flush(steps: &mut Vec<(String, String)>, current: &str, connector: &str) {
         steps.push((raw, connector.to_string()));
     }
 }
+
+/// Shell syntax headers whose entire clause is grammar rather than a command invocation
+/// (e.g. `for i in 1 2 3`, `case $x in`, `select f in *`, `function foo`).
+const NON_COMMAND_HEADERS: &[&str] = &["for", "select", "case", "function"];
+
+/// Shell grammar keywords/tokens that prefix a command or stand alone as block delimiters
+/// (`if cmd`, `while cmd`, `do cmd`, `then cmd`, `else cmd`, `done`, `fi`, `esac`, `{`, `}`, `!`).
+const SKIP_KEYWORDS: &[&str] = &[
+    "if", "then", "else", "elif", "fi", "while", "until", "do", "done", "esac", "in", "coproc",
+    "{", "}", "!",
+];
 
 /// Specification for a wrapper command: how many positional arguments it consumes
 /// before the wrapped command, and which flags consume the following token as an argument.
@@ -150,9 +179,28 @@ const WRAPPER_SPECS: &[WrapperSpec] = &[
         name: "sudo",
         positional_args: 0,
         arg_flags: &[
-            "-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt",
-            "-r", "--role", "-t", "--type", "-C", "--close-from",
-            "-T", "--command-timeout", "-U", "--other-user", "-D", "--chdir", "-R", "--chroot",
+            "-u",
+            "--user",
+            "-g",
+            "--group",
+            "-h",
+            "--host",
+            "-p",
+            "--prompt",
+            "-r",
+            "--role",
+            "-t",
+            "--type",
+            "-C",
+            "--close-from",
+            "-T",
+            "--command-timeout",
+            "-U",
+            "--other-user",
+            "-D",
+            "--chdir",
+            "-R",
+            "--chroot",
         ],
     },
     WrapperSpec {
@@ -223,16 +271,17 @@ fn find_wrapper(tok: &str) -> Option<&'static WrapperSpec> {
 
 /// Extract the tool name from a pipeline step string.
 ///
-/// Strips leading env-var assignments (`FOO=bar`), known wrapper commands,
-/// wrapper flags (both boolean and argument-taking), positional wrapper arguments
-/// (like `timeout 30` or `chrt -f 99`), leading subshell parens, and path prefixes.
+/// Strips shell grammar keywords (`for`, `while`, `do`, `done`, `then`, `fi`, …),
+/// leading env-var assignments (`FOO=bar`), known wrapper commands and their
+/// flags/positional args, leading subshell parens, and path prefixes.
 pub fn extract_tool(step: &str) -> String {
     let mut active_wrapper: Option<&'static WrapperSpec> = None;
     let mut remaining_positional: usize = 0;
     let mut skip_flag_arg = false;
+    let mut seen_non_keyword = false;
 
     for raw_tok in step.split_ascii_whitespace() {
-        let tok = raw_tok.trim_start_matches('(');
+        let tok = raw_tok.trim_start_matches('(').trim_end_matches(')');
         if tok.is_empty() {
             continue;
         }
@@ -242,15 +291,23 @@ pub fn extract_tool(step: &str) -> String {
             continue;
         }
 
+        // Before we've seen a wrapper or command, strip shell grammar keywords
+        if !seen_non_keyword {
+            if NON_COMMAND_HEADERS.contains(&tok) {
+                return String::new();
+            }
+            if SKIP_KEYWORDS.contains(&tok) {
+                continue;
+            }
+        }
+
         // Handle flags belonging to the active wrapper (before its positional args)
         if let Some(wrapper) = active_wrapper {
             if tok == "--" {
-                // End of wrapper options — next non-positional token is the command
                 active_wrapper = None;
                 continue;
             }
             if tok.starts_with('-') {
-                // Flags containing `=` carry their value inline (e.g. `--signal=KILL`)
                 if !tok.contains('=') && wrapper.arg_flags.contains(&tok) {
                     skip_flag_arg = true;
                 }
@@ -272,6 +329,8 @@ pub fn extract_tool(step: &str) -> String {
             continue;
         }
 
+        seen_non_keyword = true;
+
         // Chained or initial wrapper detection (strip path prefix so `/usr/bin/sudo` matches)
         let basename = tok.rsplit('/').next().unwrap_or(tok);
         if let Some(spec) = find_wrapper(basename) {
@@ -289,7 +348,10 @@ pub fn extract_tool(step: &str) -> String {
 /// The name part must be non-empty and consist only of alphanumerics and `_`.
 fn looks_like_assignment(tok: &str) -> bool {
     if let Some(eq_pos) = tok.find('=') {
-        eq_pos > 0 && tok[..eq_pos].chars().all(|c| c.is_alphanumeric() || c == '_')
+        eq_pos > 0
+            && tok[..eq_pos]
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_')
     } else {
         false
     }
@@ -303,13 +365,27 @@ mod tests {
         parse_pipeline(cmd).into_iter().map(|s| s.tool).collect()
     }
 
+    fn non_empty_tools(cmd: &str) -> Vec<String> {
+        parse_pipeline(cmd)
+            .into_iter()
+            .map(|s| s.tool)
+            .filter(|t| !t.is_empty())
+            .collect()
+    }
+
     fn connectors(cmd: &str) -> Vec<String> {
-        parse_pipeline(cmd).into_iter().map(|s| s.connector).collect()
+        parse_pipeline(cmd)
+            .into_iter()
+            .map(|s| s.connector)
+            .collect()
     }
 
     #[test]
     fn simple_pipe() {
-        assert_eq!(tools("grep foo bar.txt | sort | uniq -c"), vec!["grep", "sort", "uniq"]);
+        assert_eq!(
+            tools("grep foo bar.txt | sort | uniq -c"),
+            vec!["grep", "sort", "uniq"]
+        );
         assert_eq!(connectors("grep foo | sort"), vec!["|", ""]);
     }
 
@@ -317,6 +393,20 @@ mod tests {
     fn pipe_stderr_operator() {
         assert_eq!(tools("cargo test |& grep FAILED"), vec!["cargo", "grep"]);
         assert_eq!(connectors("cargo test |& grep FAILED"), vec!["|", ""]);
+    }
+
+    #[test]
+    fn background_job_split_preserves_redirects() {
+        assert_eq!(tools("sleep 1 & sleep 2"), vec!["sleep", "sleep"]);
+        assert_eq!(connectors("sleep 1 & sleep 2"), vec!["&", ""]);
+        // Redirections with `&` must NOT split
+        assert_eq!(tools("cmd &> /dev/null"), vec!["cmd"]);
+        assert_eq!(tools("cmd 2>&1 | grep err"), vec!["cmd", "grep"]);
+        // Trailing `&` produces a single step with empty connector
+        let steps = parse_pipeline("nohup python3 train.py &");
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].tool, "python3");
+        assert_eq!(steps[0].connector, "");
     }
 
     #[test]
@@ -334,6 +424,24 @@ mod tests {
     #[test]
     fn semicolon_sequence() {
         assert_eq!(tools("cd /tmp; ls -la"), vec!["cd", "ls"]);
+    }
+
+    #[test]
+    fn shell_keywords_are_not_recorded_as_tools() {
+        assert_eq!(
+            non_empty_tools("for i in 1 2 3; do echo $i; done"),
+            vec!["echo"]
+        );
+        assert_eq!(
+            non_empty_tools("while read line; do grep foo; done"),
+            vec!["read", "grep"]
+        );
+        assert_eq!(
+            non_empty_tools("if grep -q foo bar; then echo ok; else echo fail; fi"),
+            vec!["grep", "echo", "echo"]
+        );
+        assert_eq!(non_empty_tools("! grep foo bar"), vec!["grep"]);
+        assert_eq!(non_empty_tools("{ ls; pwd; }"), vec!["ls", "pwd"]);
     }
 
     #[test]
@@ -388,7 +496,10 @@ mod tests {
         assert_eq!(tools("sudo -E cargo build"), vec!["cargo"]);
         assert_eq!(tools("sudo -- ls -la"), vec!["ls"]);
         assert_eq!(tools("FOO=bar BAZ=qux grep pattern file"), vec!["grep"]);
-        assert_eq!(tools("env -i PATH=/usr/local/bin cargo build"), vec!["cargo"]);
+        assert_eq!(
+            tools("env -i PATH=/usr/local/bin cargo build"),
+            vec!["cargo"]
+        );
         assert_eq!(tools("time -p nice -n 10 make -j4"), vec!["make"]);
     }
 
@@ -397,12 +508,17 @@ mod tests {
         assert_eq!(tools("stdbuf -oL grep foo /var/log/syslog"), vec!["grep"]);
         assert_eq!(tools("stdbuf -o L grep foo /var/log/syslog"), vec!["grep"]);
         assert_eq!(tools("timeout 30 curl https://example.com"), vec!["curl"]);
-        assert_eq!(tools("timeout -k 5 30 curl https://example.com"), vec!["curl"]);
-        assert_eq!(tools("timeout --signal=KILL 30 curl https://example.com"), vec!["curl"]);
+        assert_eq!(
+            tools("timeout -k 5 30 curl https://example.com"),
+            vec!["curl"]
+        );
+        assert_eq!(
+            tools("timeout --signal=KILL 30 curl https://example.com"),
+            vec!["curl"]
+        );
         assert_eq!(tools("ionice -c 3 rsync -a /src/ /dst/"), vec!["rsync"]);
         assert_eq!(tools("doas apt upgrade"), vec!["apt"]);
         assert_eq!(tools("chrt -f 99 dd if=/dev/zero of=/dev/null"), vec!["dd"]);
-        assert_eq!(tools("nohup python3 train.py &"), vec!["python3"]);
         assert_eq!(tools("sudo timeout 60 rsync -avz /src /dst"), vec!["rsync"]);
     }
 

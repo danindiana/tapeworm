@@ -43,7 +43,10 @@ pub fn since_unix(duration_str: &str) -> Result<i64> {
 /// Handles DST transitions at midnight without panicking.
 pub fn today_start_unix() -> i64 {
     let now = Local::now();
-    let naive_midnight = now.date_naive().and_hms_opt(0, 0, 0).expect("valid midnight");
+    let naive_midnight = now
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .expect("valid midnight");
     match Local.from_local_datetime(&naive_midnight) {
         chrono::LocalResult::Single(dt) => dt.timestamp(),
         chrono::LocalResult::Ambiguous(earliest, _) => earliest.timestamp(),

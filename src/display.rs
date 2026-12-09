@@ -2,7 +2,7 @@
 
 use crate::archetype::{
     Archetype, BaselineStats, Classification, SessionFeatures, BURST_MAX_GAP_MS, BURST_MIN_CMDS,
-    DEBUGGING_FAILURE_RATE, FOCUSED_MAX_ENTROPY, MIN_CMDS,
+    DEBUGGING_FAILURE_RATE, EXPLORATORY_MIN_UNIQUE_TOOLS, FOCUSED_MAX_ENTROPY, MIN_CMDS,
 };
 use crate::db::{SessionSummary, ToolEdge};
 use crate::record::CommandRecord;
@@ -21,7 +21,6 @@ fn truncate_chars(s: &str, max_chars: usize) -> Cow<'_, str> {
         return Cow::Borrowed("");
     }
     let mut iter = s.char_indices();
-    // Check if there are strictly more than `max_chars` characters
     if iter.nth(max_chars).is_none() {
         return Cow::Borrowed(s);
     }
@@ -47,9 +46,21 @@ fn home_dir_str() -> String {
         .unwrap_or_default()
 }
 
+/// Replace leading `$HOME` with `~`, respecting path boundaries (so `/home/alice2/x`
+/// is never mangled into `~2/x`).
 fn shorten_cwd<'a>(cwd: &'a str, home: &str) -> Cow<'a, str> {
-    if !home.is_empty() && cwd.starts_with(home) {
-        Cow::Owned(format!("~{}", &cwd[home.len()..]))
+    if home.is_empty() {
+        return Cow::Borrowed(cwd);
+    }
+    let home = home.trim_end_matches('/');
+    if cwd == home {
+        Cow::Borrowed("~")
+    } else if let Some(rest) = cwd.strip_prefix(home) {
+        if rest.starts_with('/') {
+            Cow::Owned(format!("~{rest}"))
+        } else {
+            Cow::Borrowed(cwd)
+        }
     } else {
         Cow::Borrowed(cwd)
     }
@@ -84,28 +95,32 @@ fn fmt_local(unix: i64, fmt: &str) -> String {
 
 fn fmt_local_from_iso(iso: &str) -> String {
     DateTime::parse_from_rfc3339(iso)
-        .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string())
+        .map(|dt| {
+            dt.with_timezone(&Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
         .unwrap_or_else(|_| prefix_chars(iso, 19).to_string())
 }
 
 fn archetype_colored(a: &Archetype, uppercase: bool) -> String {
     let text = match (a, uppercase) {
-        (Archetype::Unknown, false)     => "unknown",
-        (Archetype::Burst, false)       => "burst",
-        (Archetype::Debugging, false)   => "debugging",
-        (Archetype::Focused, false)     => "focused",
+        (Archetype::Unknown, false) => "unknown",
+        (Archetype::Burst, false) => "burst",
+        (Archetype::Debugging, false) => "debugging",
+        (Archetype::Focused, false) => "focused",
         (Archetype::Exploratory, false) => "exploratory",
-        (Archetype::Unknown, true)      => "UNKNOWN",
-        (Archetype::Burst, true)        => "BURST",
-        (Archetype::Debugging, true)    => "DEBUGGING",
-        (Archetype::Focused, true)      => "FOCUSED",
-        (Archetype::Exploratory, true)  => "EXPLORATORY",
+        (Archetype::Unknown, true) => "UNKNOWN",
+        (Archetype::Burst, true) => "BURST",
+        (Archetype::Debugging, true) => "DEBUGGING",
+        (Archetype::Focused, true) => "FOCUSED",
+        (Archetype::Exploratory, true) => "EXPLORATORY",
     };
     match a {
-        Archetype::Unknown     => text.dimmed().to_string(),
-        Archetype::Burst       => text.cyan().bold().to_string(),
-        Archetype::Debugging   => text.red().bold().to_string(),
-        Archetype::Focused     => text.green().bold().to_string(),
+        Archetype::Unknown => text.dimmed().to_string(),
+        Archetype::Burst => text.cyan().bold().to_string(),
+        Archetype::Debugging => text.red().bold().to_string(),
+        Archetype::Focused => text.green().bold().to_string(),
         Archetype::Exploratory => text.yellow().bold().to_string(),
     }
 }
@@ -158,12 +173,7 @@ pub fn print_log(records: &[CommandRecord]) {
     println!("{table}");
 }
 
-pub fn print_stats(
-    total: i64,
-    avg_ms: f64,
-    top_cmds: &[(String, i64)],
-    hourly: &[(i64, i64)],
-) {
+pub fn print_stats(total: i64, avg_ms: f64, top_cmds: &[(String, i64)], hourly: &[(i64, i64)]) {
     println!("{}", "=== tapeworm stats ===".bold().cyan());
     println!("Total commands recorded : {}", total.to_string().yellow());
     println!("Average duration        : {:.1} ms", avg_ms);
@@ -266,7 +276,9 @@ pub fn print_failure_chains(pairs: &[(CommandRecord, CommandRecord)]) {
     }
     println!(
         "{}",
-        "=== failure chains (failed → next command) ===".bold().cyan()
+        "=== failure chains (failed → next command) ==="
+            .bold()
+            .cyan()
     );
     let home = home_dir_str();
     let mut tbl = new_table(&["Failed command", "Exit", "Dir", "→ Next command"]);
@@ -293,12 +305,12 @@ fn print_gap_histogram(records: &[CommandRecord]) {
     }
 
     const BUCKETS: &[(&str, i64, i64)] = &[
-        ("<1s",    0,       1_000),
-        ("1-5s",   1_000,   5_000),
-        ("5-30s",  5_000,   30_000),
-        ("30-60s", 30_000,  60_000),
-        ("1-5m",   60_000,  300_000),
-        (">5m",    300_000, i64::MAX),
+        ("<1s", 0, 1_000),
+        ("1-5s", 1_000, 5_000),
+        ("5-30s", 5_000, 30_000),
+        ("30-60s", 30_000, 60_000),
+        ("1-5m", 60_000, 300_000),
+        (">5m", 300_000, i64::MAX),
     ];
 
     let counts: Vec<usize> = BUCKETS
@@ -316,7 +328,11 @@ fn print_gap_histogram(records: &[CommandRecord]) {
             "  {:>6}  {:>3}  {}",
             label.dimmed(),
             n.to_string().dimmed(),
-            if n > 0 { bar.yellow().to_string() } else { String::new() }
+            if n > 0 {
+                bar.yellow().to_string()
+            } else {
+                String::new()
+            }
         );
     }
     println!();
@@ -332,11 +348,10 @@ pub fn print_semantic_results(records: &[CommandRecord], scores: &[(i64, f32)]) 
     let mut table = new_table(&["Sim", "Time", "Exit", "Dir", "Command"]);
 
     for r in records {
-        let score = r
-            .id
-            .and_then(|id| scores.iter().find(|(sid, _)| *sid == id))
-            .map(|(_, s)| *s)
-            .unwrap_or(0.0);
+        let score =
+            r.id.and_then(|id| scores.iter().find(|(sid, _)| *sid == id))
+                .map(|(_, s)| *s)
+                .unwrap_or(0.0);
 
         let sim_pct = (score.max(0.0) * 100.0).round() as u32;
         let sim_cell = if sim_pct >= 80 {
@@ -362,10 +377,18 @@ pub fn print_semantic_results(records: &[CommandRecord], scores: &[(i64, f32)]) 
 
 pub fn print_tools(top_tools: &[(String, i64)]) {
     if top_tools.is_empty() {
-        println!("{}", "No pipeline step data yet. Run some commands first.".yellow());
+        println!(
+            "{}",
+            "No pipeline step data yet. Run some commands first.".yellow()
+        );
         return;
     }
-    println!("{}", "=== top tools (by pipeline step frequency) ===".bold().cyan());
+    println!(
+        "{}",
+        "=== top tools (by pipeline step frequency) ==="
+            .bold()
+            .cyan()
+    );
     let mut tbl = new_table(&["#", "Count", "Tool", ""]);
     let max = top_tools.first().map(|(_, c)| *c).unwrap_or(1).max(1);
     for (i, (tool, cnt)) in top_tools.iter().enumerate() {
@@ -427,16 +450,24 @@ pub fn print_archetypes(
     }
 
     let mut tbl = new_table(&[
-        "Session", "Started", "Shell", "Cmds", "Archetype", "fail%", "gap̄", "entropy", "flags",
+        "Session",
+        "Started",
+        "Shell",
+        "Cmds",
+        "Archetype",
+        "fail%",
+        "gap̄",
+        "entropy",
+        "flags",
     ]);
 
     for (f, c) in pairs {
         let started = fmt_local(f.start_unix, "%Y-%m-%d %H:%M");
         let archetype_cell = match &c.archetype {
-            Archetype::Unknown     => Cell::new("unknown").fg(Color::DarkGrey),
-            Archetype::Burst       => Cell::new("burst").fg(Color::Cyan),
-            Archetype::Debugging   => Cell::new("debugging").fg(Color::Red),
-            Archetype::Focused     => Cell::new("focused").fg(Color::Green),
+            Archetype::Unknown => Cell::new("unknown").fg(Color::DarkGrey),
+            Archetype::Burst => Cell::new("burst").fg(Color::Cyan),
+            Archetype::Debugging => Cell::new("debugging").fg(Color::Red),
+            Archetype::Focused => Cell::new("focused").fg(Color::Green),
             Archetype::Exploratory => Cell::new("exploratory").fg(Color::Yellow),
         };
 
@@ -455,10 +486,9 @@ pub fn print_archetypes(
             "-".to_string()
         };
 
-        let entropy_display = if f.tool_entropy > 0.0 {
-            format!("{:.2}", f.tool_entropy)
-        } else {
-            "-".to_string()
+        let entropy_display = match f.tool_entropy {
+            Some(ent) => format!("{ent:.2}"),
+            None => "-".to_string(),
         };
 
         let mut flag_parts: Vec<String> = Vec::new();
@@ -467,13 +497,35 @@ pub fn print_archetypes(
         }
         if let Some(b) = baseline {
             if b.failure_outlier(f.failure_rate) {
-                flag_parts.push(if f.failure_rate > b.failure_mean { "↑fail" } else { "↓fail" }.to_string());
+                flag_parts.push(
+                    if f.failure_rate > b.failure_mean {
+                        "↑fail"
+                    } else {
+                        "↓fail"
+                    }
+                    .to_string(),
+                );
             }
             if b.gap_outlier(f.mean_gap_ms) {
-                flag_parts.push(if f.mean_gap_ms > b.gap_mean { "↑gap" } else { "↓gap" }.to_string());
+                flag_parts.push(
+                    if f.mean_gap_ms > b.gap_mean {
+                        "↑gap"
+                    } else {
+                        "↓gap"
+                    }
+                    .to_string(),
+                );
             }
             if b.entropy_outlier(f.tool_entropy) {
-                flag_parts.push(if f.tool_entropy > b.entropy_mean { "↑ent" } else { "↓ent" }.to_string());
+                let ent = f.tool_entropy.unwrap_or(0.0);
+                flag_parts.push(
+                    if ent > b.entropy_mean {
+                        "↑ent"
+                    } else {
+                        "↓ent"
+                    }
+                    .to_string(),
+                );
             }
         }
 
@@ -526,7 +578,11 @@ pub fn print_archetype_explain(f: &SessionFeatures, c: &Classification) {
 
     // Feature summary
     println!("{}", "Features:".bold());
-    println!("  {:<16} {}", "cmd_count".dimmed(), f.cmd_count.to_string().yellow());
+    println!(
+        "  {:<16} {}",
+        "cmd_count".dimmed(),
+        f.cmd_count.to_string().yellow()
+    );
     println!(
         "  {:<16} {}",
         "failure_rate".dimmed(),
@@ -549,23 +605,30 @@ pub fn print_archetype_explain(f: &SessionFeatures, c: &Classification) {
         fmt_gap(f.max_gap_ms).dimmed(),
         cv_suffix.dimmed()
     );
-    let ent_str = if f.tool_entropy > 0.0 {
-        format!("{:.3}", f.tool_entropy)
-    } else {
-        "-".to_string()
+    let ent_str = match f.tool_entropy {
+        Some(ent) => format!("{ent:.3}  (unique tools: {})", f.unique_tools),
+        None => "-  (no pipeline steps)".to_string(),
     };
     println!("  {:<16} {}", "tool_entropy".dimmed(), ent_str.yellow());
     println!();
 
-    // Decision path — uses shared constants from archetype module
+    // Decision path — mirrors archetype::classify() with shared constants
     println!("{}", "Decision path:".bold());
 
     let gate1_pass = f.cmd_count >= MIN_CMDS;
     println!(
         "  {} cmd_count ≥ {MIN_CMDS}?           {}  →  {}",
-        if gate1_pass { "✓".green() } else { "✗".red() },
+        if gate1_pass {
+            "✓".green()
+        } else {
+            "✗".red()
+        },
         format!("{} ≥ {MIN_CMDS}", f.cmd_count).dimmed(),
-        if gate1_pass { "continue".dimmed() } else { "UNKNOWN  ◀".red().bold() }
+        if gate1_pass {
+            "continue".dimmed()
+        } else {
+            "UNKNOWN  ◀".red().bold()
+        }
     );
     if !gate1_pass {
         println!();
@@ -577,9 +640,17 @@ pub fn print_archetype_explain(f: &SessionFeatures, c: &Classification) {
     let gate2_fire = f.failure_rate > DEBUGGING_FAILURE_RATE;
     println!(
         "  {} failure_rate > {fail_thresh_pct:.0}%?       {}  →  {}",
-        if gate2_fire { "✓".green() } else { "✗".dimmed() },
+        if gate2_fire {
+            "✓".green()
+        } else {
+            "✗".dimmed()
+        },
         format!("{:.1}% > {fail_thresh_pct:.0}%", f.failure_rate * 100.0).dimmed(),
-        if gate2_fire { "DEBUGGING  ◀".red().bold() } else { "skip".dimmed() }
+        if gate2_fire {
+            "DEBUGGING  ◀".red().bold()
+        } else {
+            "skip".dimmed()
+        }
     );
     if gate2_fire {
         println!();
@@ -593,14 +664,32 @@ pub fn print_archetype_explain(f: &SessionFeatures, c: &Classification) {
     let burst_secs = (BURST_MAX_GAP_MS / 1000.0) as i64;
     println!(
         "  {} gap < {burst_secs}s AND cmds ≥ {BURST_MIN_CMDS}?   {}  AND  {}  →  {}",
-        if gate3_fire { "✓".green() } else { "✗".dimmed() },
+        if gate3_fire {
+            "✓".green()
+        } else {
+            "✗".dimmed()
+        },
         if f.mean_gap_ms > 0.0 {
-            format!("{} < {burst_secs}s {}", fmt_gap(f.mean_gap_ms as i64), if gap_ok { "✓" } else { "✗" }).dimmed()
+            format!(
+                "{} < {burst_secs}s {}",
+                fmt_gap(f.mean_gap_ms as i64),
+                if gap_ok { "✓" } else { "✗" }
+            )
+            .dimmed()
         } else {
             "no gap data ✗".dimmed()
         },
-        format!("{} ≥ {BURST_MIN_CMDS} {}", f.cmd_count, if cnt_ok { "✓" } else { "✗" }).dimmed(),
-        if gate3_fire { "BURST  ◀".cyan().bold() } else { "skip".dimmed() }
+        format!(
+            "{} ≥ {BURST_MIN_CMDS} {}",
+            f.cmd_count,
+            if cnt_ok { "✓" } else { "✗" }
+        )
+        .dimmed(),
+        if gate3_fire {
+            "BURST  ◀".cyan().bold()
+        } else {
+            "skip".dimmed()
+        }
     );
     if gate3_fire {
         println!();
@@ -608,30 +697,37 @@ pub fn print_archetype_explain(f: &SessionFeatures, c: &Classification) {
         return;
     }
 
-    let gate4_fire = f.tool_entropy > 0.0 && f.tool_entropy < FOCUSED_MAX_ENTROPY;
-    println!(
-        "  {} entropy > 0 AND < {FOCUSED_MAX_ENTROPY:.2}?  {}  →  {}",
-        if gate4_fire { "✓".green() } else { "✗".dimmed() },
-        format!("{:.3} < {FOCUSED_MAX_ENTROPY:.2}", f.tool_entropy).dimmed(),
-        if gate4_fire { "FOCUSED  ◀".green().bold() } else { "skip".dimmed() }
-    );
-    if gate4_fire {
-        println!();
-        println!("  {}", "Classification: FOCUSED".bold().green());
-        return;
+    match f.tool_entropy {
+        Some(ent) => {
+            let exp_fire =
+                ent >= FOCUSED_MAX_ENTROPY && f.unique_tools >= EXPLORATORY_MIN_UNIQUE_TOOLS;
+            println!(
+                "  {} entropy ≥ {FOCUSED_MAX_ENTROPY:.2} AND tools ≥ {EXPLORATORY_MIN_UNIQUE_TOOLS}?  {:.3} / {}  →  {}",
+                if exp_fire { "✓".green() } else { "✗".dimmed() },
+                ent,
+                f.unique_tools,
+                if exp_fire {
+                    "EXPLORATORY  ◀".yellow().bold()
+                } else {
+                    "FOCUSED  ◀".green().bold()
+                }
+            );
+        }
+        None => {
+            println!(
+                "  {} pipeline steps present?   {}  →  {}",
+                "✗".dimmed(),
+                "none".dimmed(),
+                "UNKNOWN  ◀".dimmed()
+            );
+        }
     }
-
-    let gate5_fire = f.tool_entropy >= FOCUSED_MAX_ENTROPY;
-    println!(
-        "  {} entropy ≥ {FOCUSED_MAX_ENTROPY:.2}?           {}  →  {}",
-        if gate5_fire { "✓".green() } else { "✗".dimmed() },
-        format!("{:.3} ≥ {FOCUSED_MAX_ENTROPY:.2}", f.tool_entropy).dimmed(),
-        if gate5_fire { "EXPLORATORY  ◀".yellow().bold() } else { "skip".dimmed() }
-    );
 
     println!();
     let label = if c.archetype == Archetype::Unknown {
-        "UNKNOWN (no gap data, no pipeline steps)".dimmed().to_string()
+        "UNKNOWN (no gap data, no pipeline steps)"
+            .dimmed()
+            .to_string()
     } else {
         archetype_colored(&c.archetype, true)
     };
@@ -654,10 +750,9 @@ pub fn print_session_archetype_summary(f: &SessionFeatures, c: &Classification) 
     } else {
         "-".dimmed().to_string()
     };
-    let ent_str = if f.tool_entropy > 0.0 {
-        format!("{:.2}", f.tool_entropy).dimmed().to_string()
-    } else {
-        "-".dimmed().to_string()
+    let ent_str = match f.tool_entropy {
+        Some(ent) => format!("{ent:.2}").dimmed().to_string(),
+        None => "-".dimmed().to_string(),
     };
     let interrupted = if c.interrupted {
         "  ⚠ interrupted".truecolor(255, 165, 0).to_string()
@@ -672,9 +767,15 @@ pub fn print_session_archetype_summary(f: &SessionFeatures, c: &Classification) 
 
 /// Taint analysis: credential flow through pipelines.
 pub fn print_taint(pipelines: &[TaintedPipeline], show_clean: bool) {
-    println!("{}", "=== taint analysis: credential flow ===".bold().cyan());
+    println!(
+        "{}",
+        "=== taint analysis: credential flow ===".bold().cyan()
+    );
     if pipelines.is_empty() {
-        println!("{}", "No commands with credential exposure found in corpus.".yellow());
+        println!(
+            "{}",
+            "No commands with credential exposure found in corpus.".yellow()
+        );
         println!(
             "{}",
             "  (Commands with --token, --password, API_KEY=… etc. will appear here once recorded)"
@@ -702,14 +803,17 @@ pub fn print_taint(pipelines: &[TaintedPipeline], show_clean: bool) {
 
     for pipeline in pipelines {
         let ts = fmt_local_from_iso(&pipeline.timestamp_iso);
-        println!("{} {}", format!("[{ts}]").dimmed(), pipeline.command_text.bold());
+        println!(
+            "{} {}",
+            format!("[{ts}]").dimmed(),
+            pipeline.command_text.bold()
+        );
 
         for step in &pipeline.steps {
             if !show_clean && step.label == TaintLabel::Clean {
                 continue;
             }
 
-            // Pad BEFORE applying ANSI color escapes so columns align cleanly
             let tool_padded = format!("{:<10}", truncate_chars(&step.tool, 10));
             let label_raw = match &step.label {
                 TaintLabel::NetworkSink
@@ -720,33 +824,25 @@ pub fn print_taint(pipelines: &[TaintedPipeline], show_clean: bool) {
             };
             let label_padded = format!("{label_raw:<16}");
             let label_cell = match &step.label {
-                TaintLabel::Clean         => label_padded.dimmed().to_string(),
-                TaintLabel::TaintSource   => label_padded.yellow().bold().to_string(),
+                TaintLabel::Clean => label_padded.dimmed().to_string(),
+                TaintLabel::TaintSource => label_padded.yellow().bold().to_string(),
                 TaintLabel::CredentialUse => label_padded.yellow().to_string(),
-                TaintLabel::Propagated    => label_padded.dimmed().to_string(),
-                TaintLabel::NetworkSink   => label_padded.red().bold().to_string(),
-                TaintLabel::FileSink      => label_padded.red().to_string(),
-                TaintLabel::ProcessSink   => label_padded.red().to_string(),
-                TaintLabel::Discarded     => label_padded.green().dimmed().to_string(),
-                TaintLabel::ResponseSink  => label_padded.truecolor(255, 165, 0).to_string(),
+                TaintLabel::Propagated => label_padded.dimmed().to_string(),
+                TaintLabel::NetworkSink => label_padded.red().bold().to_string(),
+                TaintLabel::FileSink => label_padded.red().to_string(),
+                TaintLabel::ProcessSink => label_padded.red().to_string(),
+                TaintLabel::Discarded => label_padded.green().dimmed().to_string(),
+                TaintLabel::ResponseSink => label_padded.truecolor(255, 165, 0).to_string(),
             };
 
             let raw_display = truncate_chars(&step.raw, 60);
-            let note = if step.tool == "tee"
-                && matches!(step.label, TaintLabel::Propagated | TaintLabel::TaintSource)
-            {
-                "  [tee: also writes to file]".yellow().dimmed().to_string()
-            } else {
-                String::new()
-            };
 
             println!(
-                "  {:>2}  {}  [{}]  {}{}",
+                "  {:>2}  {}  [{}]  {}",
                 step.step_index,
                 tool_padded.cyan(),
                 label_cell,
-                raw_display.dimmed(),
-                note
+                raw_display.dimmed()
             );
         }
         println!();
@@ -768,11 +864,11 @@ pub fn print_graph(edges: &[ToolEdge]) {
     for (i, e) in edges.iter().enumerate() {
         let bar_len = ((e.weight as f64 / max as f64) * 28.0) as usize;
         let connector_cell = match e.connector.as_str() {
-            "|"  => Cell::new("|").fg(Color::Green),
+            "|" => Cell::new("|").fg(Color::Green),
             "&&" => Cell::new("&&").fg(Color::Cyan),
             "||" => Cell::new("||").fg(Color::Yellow),
-            ";"  => Cell::new(";").fg(Color::DarkGrey),
-            _    => Cell::new(&e.connector),
+            ";" => Cell::new(";").fg(Color::DarkGrey),
+            _ => Cell::new(&e.connector),
         };
         tbl.add_row(vec![
             Cell::new((i + 1).to_string()),
@@ -824,11 +920,11 @@ pub fn print_dot(edges: &[ToolEdge]) {
     for e in edges {
         let penwidth = 0.5 + (e.weight as f64 / max_weight) * 5.5;
         let (color, style) = match e.connector.as_str() {
-            "|"  => ("#44bb66", "solid"),
+            "|" => ("#44bb66", "solid"),
             "&&" => ("#4499dd", "solid"),
             "||" => ("#dd8833", "dashed"),
-            ";"  => ("#888888", "dotted"),
-            _    => ("#aaaaaa", "solid"),
+            ";" => ("#888888", "dotted"),
+            _ => ("#aaaaaa", "solid"),
         };
         let from = e.from.replace('\\', "\\\\").replace('"', "\\\"");
         let to = e.to.replace('\\', "\\\\").replace('"', "\\\"");
@@ -848,7 +944,6 @@ mod tests {
     fn truncate_chars_ascii_and_multibyte() {
         assert_eq!(truncate_chars("hello", 5), "hello");
         assert_eq!(truncate_chars("hello world", 5), "hell…");
-        // Multi-byte UTF-8 (emoji, em-dash, CJK) must never panic
         let s = "echo 🚀 — 日本語テスト — done";
         let t = truncate_chars(s, 10);
         assert_eq!(t.chars().count(), 10);
@@ -863,8 +958,13 @@ mod tests {
     }
 
     #[test]
-    fn shorten_cwd_replaces_home() {
+    fn shorten_cwd_respects_path_boundary() {
+        assert_eq!(shorten_cwd("/home/alice", "/home/alice"), "~");
         assert_eq!(shorten_cwd("/home/alice/proj", "/home/alice"), "~/proj");
+        assert_eq!(
+            shorten_cwd("/home/alice2/sibling", "/home/alice"),
+            "/home/alice2/sibling"
+        );
         assert_eq!(shorten_cwd("/tmp/other", "/home/alice"), "/tmp/other");
         assert_eq!(shorten_cwd("/tmp/other", ""), "/tmp/other");
     }
@@ -883,7 +983,7 @@ mod tests {
     #[test]
     fn fmt_local_from_iso_valid_and_fallback() {
         let formatted = fmt_local_from_iso("2026-03-26T18:00:00+00:00");
-        assert_eq!(formatted.len(), 19); // YYYY-MM-DD HH:MM:SS
+        assert_eq!(formatted.len(), 19);
         assert_eq!(fmt_local_from_iso("not-a-date"), "not-a-date");
     }
 }
