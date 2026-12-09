@@ -1,1 +1,10 @@
 /target
+.pytest_cache/
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+*.db
+*.db-wal
+*.db-shm
+

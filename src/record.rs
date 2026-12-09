@@ -20,32 +20,36 @@ pub struct CommandRecord {
     pub session_id: String,
 }
 
+/// Metadata captured alongside a recorded command execution.
+#[derive(Debug, Clone)]
+pub struct RecordInput {
+    pub command: String,
+    pub cwd: String,
+    pub exit_code: i64,
+    pub duration_ms: i64,
+    pub gap_ms: i64,
+    pub shell: String,
+    pub user: String,
+    pub hostname: String,
+    pub session_id: String,
+}
+
 impl CommandRecord {
-    pub fn new(
-        command: String,
-        cwd: String,
-        exit_code: i64,
-        duration_ms: i64,
-        gap_ms: i64,
-        shell: String,
-        user: String,
-        hostname: String,
-        session_id: String,
-    ) -> Self {
+    pub fn from_input(input: RecordInput) -> Self {
         let now = Utc::now();
         Self {
             id: None,
             timestamp_unix: now.timestamp(),
             timestamp_iso: now.to_rfc3339(),
-            command,
-            cwd,
-            exit_code,
-            duration_ms,
-            gap_ms,
-            shell,
-            user,
-            hostname,
-            session_id,
+            command: input.command,
+            cwd: input.cwd,
+            exit_code: input.exit_code,
+            duration_ms: input.duration_ms,
+            gap_ms: input.gap_ms,
+            shell: input.shell,
+            user: input.user,
+            hostname: input.hostname,
+            session_id: input.session_id,
         }
     }
 }

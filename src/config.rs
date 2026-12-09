@@ -1,5 +1,5 @@
-/// User configuration loaded from ~/.config/tapeworm/config.toml.
-/// All fields are optional — missing keys fall back to compiled-in defaults.
+//! User configuration loaded from `<config_dir>/tapeworm/config.toml`.
+//! All fields are optional — missing keys fall back to compiled-in defaults.
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -50,13 +50,10 @@ impl Default for DisplayConfig {
 }
 
 pub fn config_path() -> PathBuf {
-    let mut p = dirs::config_local_dir()
-        .unwrap_or_else(|| {
-            PathBuf::from(format!(
-                "{}/.config",
-                std::env::var("HOME").unwrap_or_default()
-            ))
-        });
+    let mut p = dirs::config_local_dir().unwrap_or_else(|| {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(home).join(".config")
+    });
     p.push("tapeworm");
     p.push("config.toml");
     p

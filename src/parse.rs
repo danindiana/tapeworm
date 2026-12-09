@@ -1,4 +1,6 @@
-/// A single step within a pipeline (one side of a `|`, `&&`, `||`, or `;`).
+//! Pipeline step parser and tool name extraction.
+
+/// A single step within a pipeline (one side of a `|`, `|&`, `&&`, `||`, or `;`).
 #[derive(Debug, Clone)]
 pub struct PipelineStep {
     pub index: usize,
@@ -12,24 +14,27 @@ pub struct PipelineStep {
 
 /// Split a shell command string into pipeline steps.
 ///
-/// Splits on `|`, `&&`, `||`, `;` at the top level only — respects single quotes,
-/// double quotes, backslash escapes, `(` `)` subshell groupings, and `$(` expansions.
+/// Splits on `|`, `|&`, `&&`, `||`, `;` at the top level only — respects single quotes,
+/// double quotes, backslash escapes, backticks, `(` `)` subshell groupings, and `$(...)` expansions.
 pub fn parse_pipeline(cmd: &str) -> Vec<PipelineStep> {
     let mut steps: Vec<(String, String)> = Vec::new(); // (raw, connector)
     let mut current = String::new();
     let mut chars = cmd.chars().peekable();
     let mut in_single = false;
     let mut in_double = false;
-    let mut depth: usize = 0; // paren/subshell nesting depth
+    let mut in_backtick = false;
+    // Saved (in_single, in_double) quote state for each open `(` or `$(` nesting level.
+    let mut paren_stack: Vec<(bool, bool)> = Vec::new();
 
     while let Some(c) = chars.next() {
+        let top_level = !in_single && !in_double && !in_backtick && paren_stack.is_empty();
         match c {
             // --- Quote handling ---
-            '\'' if !in_double => {
+            '\'' if !in_double && !in_backtick => {
                 in_single = !in_single;
                 current.push(c);
             }
-            '"' if !in_single => {
+            '"' if !in_single && !in_backtick => {
                 in_double = !in_double;
                 current.push(c);
             }
@@ -42,51 +47,65 @@ pub fn parse_pipeline(cmd: &str) -> Vec<PipelineStep> {
                 }
             }
 
-            // --- $( subshell: increment depth (works in both normal and double-quote context) ---
-            '$' if !in_single => {
+            // --- Backtick command substitution (not in single quotes) ---
+            '`' if !in_single => {
+                in_backtick = !in_backtick;
+                current.push(c);
+            }
+
+            // --- $( subshell: push quote context and start fresh inside subshell ---
+            '$' if !in_single && !in_backtick => {
                 current.push(c);
                 if chars.peek() == Some(&'(') {
                     current.push(chars.next().unwrap());
-                    depth += 1;
+                    paren_stack.push((in_single, in_double));
+                    in_single = false;
+                    in_double = false;
                 }
             }
 
             // --- Bare ( increments depth when not in any quote ---
-            '(' if !in_single && !in_double => {
-                depth += 1;
+            '(' if !in_single && !in_double && !in_backtick => {
+                paren_stack.push((in_single, in_double));
                 current.push(c);
             }
 
-            // --- ) decrements depth when not in single quotes.
-            //     Using !in_single (not !in_double) so that ) inside "$(cmd)" closes correctly.
-            ')' if !in_single => {
-                depth = depth.saturating_sub(1);
+            // --- ) closes the current subshell/group when outside quotes inside it ---
+            ')' if !in_single && !in_double && !in_backtick => {
+                if let Some((prev_s, prev_d)) = paren_stack.pop() {
+                    in_single = prev_s;
+                    in_double = prev_d;
+                }
                 current.push(c);
             }
 
-            // --- Operators — only split at depth 0, outside all quotes ---
-            '|' if !in_single && !in_double && depth == 0 => {
+            // --- Operators — only split at top level ---
+            '|' if top_level => {
                 if chars.peek() == Some(&'|') {
                     chars.next();
                     flush(&mut steps, &current, "||");
                 } else {
+                    if chars.peek() == Some(&'&') {
+                        // bash/zsh `|&` (pipe stdout+stderr) — record as `|`
+                        chars.next();
+                    }
                     flush(&mut steps, &current, "|");
                 }
                 current.clear();
             }
 
-            '&' if !in_single && !in_double && depth == 0 => {
+            '&' if top_level => {
                 if chars.peek() == Some(&'&') {
                     chars.next();
                     flush(&mut steps, &current, "&&");
                     current.clear();
                 } else {
-                    // Bare & (background job) — keep as part of step text
+                    // Bare & (background job or &>) — keep as part of step text
                     current.push(c);
                 }
             }
 
-            ';' if !in_single && !in_double && depth == 0 => {
+            ';' if top_level => {
                 flush(&mut steps, &current, ";");
                 current.clear();
             }
@@ -118,71 +137,150 @@ fn flush(steps: &mut Vec<(String, String)>, current: &str, connector: &str) {
     }
 }
 
-/// Wrapper commands that take only flags before the real command.
-/// Flag-skipping is enabled after any of these are seen.
-const WRAPPERS: &[&str] = &[
-    // privilege / environment
-    "sudo", "env", "doas",
-    // scheduling / resource control (flag-only forms: nice -n N, ionice -c C -n N, chrt -f 99)
-    "nice", "ionice", "chrt",
-    // buffering / I/O control (flags like -oL)
-    "stdbuf",
-    // execution control
-    "nohup", "time",
-    // shell builtins and meta-wrappers
-    "watch", "command", "builtin",
+/// Specification for a wrapper command: how many positional arguments it consumes
+/// before the wrapped command, and which flags consume the following token as an argument.
+struct WrapperSpec {
+    name: &'static str,
+    positional_args: usize,
+    arg_flags: &'static [&'static str],
+}
+
+const WRAPPER_SPECS: &[WrapperSpec] = &[
+    WrapperSpec {
+        name: "sudo",
+        positional_args: 0,
+        arg_flags: &[
+            "-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt",
+            "-r", "--role", "-t", "--type", "-C", "--close-from",
+            "-T", "--command-timeout", "-U", "--other-user", "-D", "--chdir", "-R", "--chroot",
+        ],
+    },
+    WrapperSpec {
+        name: "env",
+        positional_args: 0,
+        arg_flags: &["-u", "--unset", "-C", "--chdir", "-S", "--split-string"],
+    },
+    WrapperSpec {
+        name: "doas",
+        positional_args: 0,
+        arg_flags: &["-u", "-C"],
+    },
+    WrapperSpec {
+        name: "nice",
+        positional_args: 0,
+        arg_flags: &["-n", "--adjustment"],
+    },
+    WrapperSpec {
+        name: "ionice",
+        positional_args: 0,
+        arg_flags: &["-c", "--class", "-n", "--classdata", "-p", "-P", "-u"],
+    },
+    WrapperSpec {
+        name: "chrt",
+        positional_args: 1, // chrt [flags] PRIORITY CMD
+        arg_flags: &["-p", "--pid"],
+    },
+    WrapperSpec {
+        name: "stdbuf",
+        positional_args: 0,
+        arg_flags: &["-i", "--input", "-o", "--output", "-e", "--error"],
+    },
+    WrapperSpec {
+        name: "nohup",
+        positional_args: 0,
+        arg_flags: &[],
+    },
+    WrapperSpec {
+        name: "time",
+        positional_args: 0,
+        arg_flags: &["-f", "--format", "-o", "--output"],
+    },
+    WrapperSpec {
+        name: "watch",
+        positional_args: 0,
+        arg_flags: &["-n", "--interval"],
+    },
+    WrapperSpec {
+        name: "timeout",
+        positional_args: 1, // timeout [flags] DURATION CMD
+        arg_flags: &["-k", "--kill-after", "-s", "--signal"],
+    },
+    WrapperSpec {
+        name: "command",
+        positional_args: 0,
+        arg_flags: &[],
+    },
+    WrapperSpec {
+        name: "builtin",
+        positional_args: 0,
+        arg_flags: &[],
+    },
 ];
 
-/// Wrappers that take exactly one positional (non-flag) argument before the command.
-/// `skip_next` is set when these are encountered so the argument is consumed.
-/// Example: `timeout 30 curl` — 30 is a bare positional, not a flag.
-const WRAPPERS_POSITIONAL: &[&str] = &[
-    "timeout",   // timeout DURATION CMD
-];
+fn find_wrapper(tok: &str) -> Option<&'static WrapperSpec> {
+    WRAPPER_SPECS.iter().find(|w| w.name == tok)
+}
 
 /// Extract the tool name from a pipeline step string.
 ///
 /// Strips leading env-var assignments (`FOO=bar`), known wrapper commands,
-/// flags belonging to wrappers (`-u`, `--user`, etc.), and path prefixes.
-///
-/// Short flags of the form `-X` (exactly 2 chars) are assumed to consume the
-/// following token as their argument (e.g. `sudo -u root cmd` → `cmd`).
-/// Wrapper detection always takes precedence over flag-skipping so that
-/// chained wrappers like `sudo timeout 60 rsync` are handled correctly.
+/// wrapper flags (both boolean and argument-taking), positional wrapper arguments
+/// (like `timeout 30` or `chrt -f 99`), leading subshell parens, and path prefixes.
 pub fn extract_tool(step: &str) -> String {
-    let mut skip_flags = false;
-    let mut skip_next = false; // true when a short flag or positional-arg wrapper consumed a slot
-    for tok in step.split_ascii_whitespace() {
-        // Consume argument slot of a preceding short flag or positional wrapper arg
-        if skip_next {
-            skip_next = false;
+    let mut active_wrapper: Option<&'static WrapperSpec> = None;
+    let mut remaining_positional: usize = 0;
+    let mut skip_flag_arg = false;
+
+    for raw_tok in step.split_ascii_whitespace() {
+        let tok = raw_tok.trim_start_matches('(');
+        if tok.is_empty() {
             continue;
         }
+
+        if skip_flag_arg {
+            skip_flag_arg = false;
+            continue;
+        }
+
+        // Handle flags belonging to the active wrapper (before its positional args)
+        if let Some(wrapper) = active_wrapper {
+            if tok == "--" {
+                // End of wrapper options — next non-positional token is the command
+                active_wrapper = None;
+                continue;
+            }
+            if tok.starts_with('-') {
+                // Flags containing `=` carry their value inline (e.g. `--signal=KILL`)
+                if !tok.contains('=') && wrapper.arg_flags.contains(&tok) {
+                    skip_flag_arg = true;
+                }
+                continue;
+            }
+        }
+
+        // Consume wrapper positional args (e.g., DURATION in `timeout -k 5 30 curl`)
+        if remaining_positional > 0 {
+            remaining_positional -= 1;
+            if remaining_positional == 0 {
+                active_wrapper = None;
+            }
+            continue;
+        }
+
         // Skip env-var assignments: FOO=bar, _VAR=x, etc.
         if looks_like_assignment(tok) {
             continue;
         }
-        // Wrapper detection before flag-skipping: handles chained wrappers correctly.
-        if WRAPPERS.contains(&tok) {
-            skip_flags = true;
+
+        // Chained or initial wrapper detection (strip path prefix so `/usr/bin/sudo` matches)
+        let basename = tok.rsplit('/').next().unwrap_or(tok);
+        if let Some(spec) = find_wrapper(basename) {
+            active_wrapper = Some(spec);
+            remaining_positional = spec.positional_args;
             continue;
         }
-        // Wrappers with one bare positional argument (e.g. timeout DURATION)
-        if WRAPPERS_POSITIONAL.contains(&tok) {
-            skip_next = true;
-            continue;
-        }
-        // Skip flags belonging to the preceding wrapper
-        if skip_flags && tok.starts_with('-') {
-            // Short flags (-X, 2 chars) typically take an argument — skip it too
-            if tok.len() == 2 {
-                skip_next = true;
-            }
-            continue;
-        }
-        let _ = skip_flags; // consumed above; reset is implicit via `return` below
-        // Strip any path prefix (e.g. `/usr/bin/grep` → `grep`)
-        return tok.rsplit('/').next().unwrap_or(tok).to_string();
+
+        return basename.to_string();
     }
     String::new()
 }
@@ -196,8 +294,6 @@ fn looks_like_assignment(tok: &str) -> bool {
         false
     }
 }
-
-// --- Tests ---
 
 #[cfg(test)]
 mod tests {
@@ -215,6 +311,12 @@ mod tests {
     fn simple_pipe() {
         assert_eq!(tools("grep foo bar.txt | sort | uniq -c"), vec!["grep", "sort", "uniq"]);
         assert_eq!(connectors("grep foo | sort"), vec!["|", ""]);
+    }
+
+    #[test]
+    fn pipe_stderr_operator() {
+        assert_eq!(tools("cargo test |& grep FAILED"), vec!["cargo", "grep"]);
+        assert_eq!(connectors("cargo test |& grep FAILED"), vec!["|", ""]);
     }
 
     #[test]
@@ -244,7 +346,6 @@ mod tests {
 
     #[test]
     fn quoted_pipe_not_split() {
-        // The | inside single quotes must not be treated as a pipe operator
         let steps = parse_pipeline("echo 'hello | world'");
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0].tool, "echo");
@@ -252,16 +353,29 @@ mod tests {
 
     #[test]
     fn subshell_pipe_not_split() {
-        // The | inside $(...) must not be treated as a pipeline split
         let steps = parse_pipeline("echo \"$(date | tr ' ' '_')\"");
         assert_eq!(steps.len(), 1);
     }
 
     #[test]
+    fn subshell_with_quoted_close_paren_not_split() {
+        let steps = parse_pipeline("echo \"$(grep ')' file | wc)\"");
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].tool, "echo");
+    }
+
+    #[test]
+    fn backtick_pipe_not_split() {
+        let steps = parse_pipeline("echo `ls | wc -l`");
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].tool, "echo");
+    }
+
+    #[test]
     fn grouped_subshell() {
-        // (cmd1 && cmd2) | cmd3 — the && inside parens should not split
         let steps = parse_pipeline("(cd /tmp && ls) | grep foo");
         assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].tool, "cd");
         assert_eq!(steps[0].connector, "|");
         assert_eq!(steps[1].tool, "grep");
     }
@@ -270,26 +384,25 @@ mod tests {
     fn wrapper_stripping() {
         assert_eq!(tools("sudo apt install vim"), vec!["apt"]);
         assert_eq!(tools("sudo -u root rsync -av /src /dst"), vec!["rsync"]);
+        assert_eq!(tools("sudo --user root rsync -av /src /dst"), vec!["rsync"]);
+        assert_eq!(tools("sudo -E cargo build"), vec!["cargo"]);
+        assert_eq!(tools("sudo -- ls -la"), vec!["ls"]);
         assert_eq!(tools("FOO=bar BAZ=qux grep pattern file"), vec!["grep"]);
-        assert_eq!(tools("env PATH=/usr/local/bin cargo build"), vec!["cargo"]);
-        assert_eq!(tools("time nice -n 10 make -j4"), vec!["make"]);
+        assert_eq!(tools("env -i PATH=/usr/local/bin cargo build"), vec!["cargo"]);
+        assert_eq!(tools("time -p nice -n 10 make -j4"), vec!["make"]);
     }
 
     #[test]
     fn wrapper_stripping_extended() {
-        // stdbuf: line-buffer output of a command
         assert_eq!(tools("stdbuf -oL grep foo /var/log/syslog"), vec!["grep"]);
-        // timeout: kill after N seconds
+        assert_eq!(tools("stdbuf -o L grep foo /var/log/syslog"), vec!["grep"]);
         assert_eq!(tools("timeout 30 curl https://example.com"), vec!["curl"]);
-        // ionice: I/O scheduling class
+        assert_eq!(tools("timeout -k 5 30 curl https://example.com"), vec!["curl"]);
+        assert_eq!(tools("timeout --signal=KILL 30 curl https://example.com"), vec!["curl"]);
         assert_eq!(tools("ionice -c 3 rsync -a /src/ /dst/"), vec!["rsync"]);
-        // doas: OpenBSD sudo equivalent
         assert_eq!(tools("doas apt upgrade"), vec!["apt"]);
-        // chrt: realtime scheduling
         assert_eq!(tools("chrt -f 99 dd if=/dev/zero of=/dev/null"), vec!["dd"]);
-        // nohup survives logout
         assert_eq!(tools("nohup python3 train.py &"), vec!["python3"]);
-        // chained wrappers: sudo + timeout + the real tool
         assert_eq!(tools("sudo timeout 60 rsync -avz /src /dst"), vec!["rsync"]);
     }
 

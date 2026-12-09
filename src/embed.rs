@@ -1,6 +1,8 @@
-/// Ollama HTTP client for generating text embeddings.
+//! Ollama HTTP client for generating text embeddings.
+
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 pub const DEFAULT_MODEL: &str = "nomic-embed-text";
 pub const DEFAULT_URL: &str = "http://localhost:11434";
@@ -8,7 +10,7 @@ pub const DEFAULT_URL: &str = "http://localhost:11434";
 pub struct OllamaClient {
     base_url: String,
     pub model: String,
-    client: reqwest::blocking::Client,
+    agent: ureq::Agent,
 }
 
 /// POST /api/embed request body (newer Ollama batch endpoint)
@@ -29,29 +31,24 @@ impl OllamaClient {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             model: model.to_string(),
-            client: reqwest::blocking::Client::builder()
-                .timeout(std::time::Duration::from_secs(60))
-                .build()
-                .expect("failed to build HTTP client"),
+            agent: ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(60))
+                .build(),
         }
     }
 
     /// Generate an embedding for a single text string.
-    /// Returns a Vec<f32> whose length depends on the model
-    /// (nomic-embed-text: 768 dims).
+    /// Returns a `Vec<f32>` whose length depends on the model (`nomic-embed-text`: 768 dims).
     pub fn embed(&self, text: &str) -> Result<Vec<f32>> {
         let url = format!("{}/api/embed", self.base_url);
         let body = EmbedRequest { model: &self.model, input: text };
 
-        let resp = self
-            .client
+        let resp: EmbedResponse = self
+            .agent
             .post(&url)
-            .json(&body)
-            .send()
+            .send_json(serde_json::to_value(&body)?)
             .with_context(|| format!("connecting to Ollama at {}", self.base_url))?
-            .error_for_status()
-            .context("Ollama returned an error status")?
-            .json::<EmbedResponse>()
+            .into_json()
             .context("deserializing Ollama embed response")?;
 
         resp.embeddings
@@ -72,17 +69,19 @@ impl OllamaClient {
             name: String,
         }
         let resp: TagsResp = self
-            .client
+            .agent
             .get(&url)
-            .send()
+            .call()
             .with_context(|| format!("connecting to Ollama at {}", self.base_url))?
-            .error_for_status()?
-            .json()?;
+            .into_json()
+            .context("deserializing Ollama /api/tags response")?;
 
-        // Match on prefix since names can be "nomic-embed-text:latest" etc.
-        let found = resp.models.iter().any(|m| {
-            m.name == self.model || m.name.starts_with(&format!("{}:", self.model))
-        });
+        // Match on exact name or `<model>:<tag>` prefix (e.g. "nomic-embed-text:latest")
+        let prefix = format!("{}:", self.model);
+        let found = resp
+            .models
+            .iter()
+            .any(|m| m.name == self.model || m.name.starts_with(&prefix));
         if found {
             Ok(self.model.clone())
         } else {
@@ -97,22 +96,24 @@ impl OllamaClient {
 
 /// Build the text that gets embedded for a command record.
 /// Including CWD gives the model project context so that
-/// "cargo build" in ~/tapeworm vs ~/other-project are distinguishable.
+/// `"cargo build"` in `~/tapeworm` vs `~/other-project` are distinguishable.
 pub fn embed_text(command: &str, cwd: &str) -> String {
     format!("shell command: {} | directory: {}", command, cwd)
 }
 
 // --- Byte serialization for SQLite BLOB storage ---
 
-/// Serialize a f32 slice as little-endian bytes.
+/// Serialize an `f32` slice as little-endian bytes.
 pub fn vec_to_blob(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
 }
 
-/// Deserialize f32 vec from little-endian bytes.
+/// Deserialize an `f32` vec from little-endian bytes.
 pub fn blob_to_vec(b: &[u8]) -> Vec<f32> {
-    b.chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+    b.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
         .collect()
 }
 
@@ -128,5 +129,12 @@ mod tests {
         for (a, b) in original.iter().zip(recovered.iter()) {
             assert!((a - b).abs() < 1e-7);
         }
+    }
+
+    #[test]
+    fn embed_text_includes_cmd_and_cwd() {
+        let t = embed_text("cargo test", "/home/user/proj");
+        assert!(t.contains("cargo test"));
+        assert!(t.contains("/home/user/proj"));
     }
 }

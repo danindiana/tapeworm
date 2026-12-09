@@ -171,13 +171,13 @@ tapeworm scrubs credential-like values before storing any command. The tokenizer
 | `$()` subshell value | `curl --token $(cat /tmp/tok)` | `curl --token <REDACTED>` |
 | Backtick substitution | `curl --token \`cat /tmp/tok\`` | `curl --token <REDACTED>` |
 
-Covered flags: `--password`, `--passwd`, `-p`, `--token`, `--secret`, `--secret-key`, `--secret-access-key`, `--api-key`, `--apikey`, `--auth`, `--auth-token`, `--bearer`, `--private-key`, `--signing-key`, `--access-key`, `--client-secret`.
+Covered flags: `--password`, `--passwd`, `--pass`, `-p`, `--token`, `--secret`, `--secret-key`, `--secret-access-key`, `--api-key`, `--apikey`, `--auth`, `--auth-token`, `--bearer`, `--private-key`, `--signing-key`, `--access-key`, `--access-key-id`, `--client-secret`.
 
-Env-var substrings: `PASSWORD`, `PASSWD`, `SECRET`, `TOKEN`, `API_KEY`, `AUTH`, `BEARER`, `PRIVATE_KEY`, `ACCESS_KEY`, `SIGNING_KEY`, `CLIENT_SECRET`.
+Env-var substrings: `PASSWORD`, `PASSWD`, `SECRET`, `TOKEN`, `API_KEY`, `APIKEY`, `AUTH`, `BEARER`, `PRIVATE_KEY`, `ACCESS_KEY`, `SIGNING_KEY`, `CLIENT_SECRET`.
 
-**Known limitation:** `-p` is overloaded — `ssh -p 22 user@host` becomes `ssh -p <REDACTED> user@host`. tapeworm errs toward redaction.
+**Known limitation:** `-p` is overloaded — `ssh -p 22 user@host` becomes `ssh -p <REDACTED> user@host`. tapeworm errs toward redaction. Uppercase `-P` (e.g. `scp -P 2222`, `xargs -P 4`) is matched case-sensitively and is not redacted.
 
-**Shell-side mitigation:** prefix with a space and set `HISTIGNORE=" *"`, or use `read -rs TOKEN` to avoid secrets appearing on the command line at all.
+**Shell-side mitigation:** prefix a command with a space (the shell hooks skip leading-space commands automatically, matching `HISTIGNORE=" *"` / `setopt HIST_IGNORE_SPACE`), or use `read -rs TOKEN` to avoid secrets appearing on the command line at all.
 
 ---
 
@@ -275,7 +275,7 @@ Every recorded command is parsed into pipeline steps at record time and stored i
 - `$(...)` subshell expansions
 - Bare `(...)` subshell groupings: `(cd /tmp && ls) | grep foo`
 
-Tool names are extracted by stripping env-var assignments, wrapper commands (`sudo`, `env`, `time`, `nice`, `nohup`, `watch`), wrapper flags, and path prefixes.
+Tool names are extracted by stripping env-var assignments, wrapper commands (`sudo`, `env`, `doas`, `time`, `nice`, `ionice`, `chrt`, `stdbuf`, `nohup`, `watch`, `timeout`, `command`, `builtin`), wrapper flags, and path prefixes.
 
 ```bash
 # Most-used tools across all pipeline positions
@@ -424,7 +424,7 @@ tapeworm session archetype
 
 ## Configuration
 
-Config file: `~/.config/tapeworm/config.toml` (created on first `tapeworm config` run).
+Config file: `~/.config/tapeworm/config.toml` on Linux (`~/Library/Application Support/tapeworm/config.toml` on macOS; run `tapeworm config` to print or create it).
 
 ```toml
 [ollama]
@@ -487,7 +487,7 @@ Schema migrations are tracked in a `schema_versions` ledger table (version, appl
 tapeworm config validate
 ```
 
-Current versions: v1 = base schema, v2 = gap_ms column.
+Current versions: v1 = base schema, v2 = `gap_ms` column, v3 = composite indexes for failure chains and pipeline self-joins.
 
 **Direct SQL access:**
 ```bash
@@ -520,7 +520,7 @@ ORDER BY fail_rate DESC;
 
 ## MCP integration (Claude Code)
 
-Two MCP servers ship with tapeworm, scoped to the project directory via `.claude.json`.
+Two MCP servers can be paired with tapeworm in Claude Code:
 
 ```bash
 # Ollama MCP — list models, generate, embed, pull, etc.
@@ -557,7 +557,7 @@ With these active, Claude Code can query your shell history in natural language,
 | `dirs` v5 | XDG data directory resolution |
 | `anyhow` v1 | Error propagation |
 | `hostname` v0.4 | Hostname resolution |
-| `reqwest` v0.12 (blocking) | Ollama HTTP client |
+| `ureq` v2 (json) | Lightweight synchronous Ollama HTTP client |
 | `toml` v0.8 | Config deserialization |
 
 ---

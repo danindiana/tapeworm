@@ -11,11 +11,12 @@ mod shell;
 mod taint;
 mod timefilter;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use colored::Colorize;
-use record::CommandRecord;
+use record::{CommandRecord, RecordInput};
 use std::env;
+use std::io::{self, BufWriter, Write};
 
 #[derive(Parser)]
 #[command(
@@ -33,7 +34,7 @@ enum Commands {
     /// Print shell integration snippet — add `eval "$(tapeworm init)"` to .zshrc/.bashrc
     Init {
         /// Shell type: zsh (default) or bash
-        #[arg(long, default_value = "zsh")]
+        #[arg(long, default_value = "zsh", value_parser = ["zsh", "bash"])]
         shell: String,
         /// Include --embed flag in hook (requires Ollama to be reachable at record time)
         #[arg(long)]
@@ -45,16 +46,16 @@ enum Commands {
 
     /// Record a command execution — called automatically by shell hooks
     Record {
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         cmd: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         cwd: String,
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
         exit: i64,
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
         duration: i64,
         /// Milliseconds since the previous command finished (idle + think time)
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
         gap: i64,
         #[arg(long, default_value = "")]
         session: String,
@@ -68,13 +69,13 @@ enum Commands {
         /// Number of records to show
         #[arg(short, long)]
         limit: Option<usize>,
-        /// Show commands since duration ago: 30m, 2h, 1d, 1w
+        /// Show commands since duration ago: 30s, 30m, 2h, 1d, 1w
         #[arg(long)]
         since: Option<String>,
         /// Show commands since midnight today
         #[arg(long)]
         today: bool,
-        /// Filter to a specific session ID (or prefix)
+        /// Filter to a specific session ID (or unique prefix)
         #[arg(long)]
         session: Option<String>,
         /// Show only commands that exited non-zero
@@ -87,7 +88,7 @@ enum Commands {
         pattern: String,
         #[arg(short, long, default_value_t = 100)]
         limit: usize,
-        /// Restrict to commands since duration ago: 30m, 2h, 1d, 1w
+        /// Restrict to commands since duration ago: 30s, 30m, 2h, 1d, 1w
         #[arg(long)]
         since: Option<String>,
         /// Restrict to commands since midnight today
@@ -131,7 +132,7 @@ enum Commands {
         #[arg(long)]
         dot: bool,
         /// Edge type filter: all (default), pipe (| only), seq (&& / || / ;)
-        #[arg(long, default_value = "all")]
+        #[arg(long, default_value = "all", value_parser = ["all", "pipe", "seq"])]
         edge_type: String,
         /// Max edges to show
         #[arg(short, long, default_value_t = 60)]
@@ -218,20 +219,50 @@ enum SessionCmd {
     },
 }
 
+fn resolve_since(since: Option<&str>, today: bool) -> Result<Option<i64>> {
+    let since_ts = match since {
+        Some(dur) => Some(timefilter::since_unix(dur).context("parsing --since duration")?),
+        None => None,
+    };
+    let today_ts = if today {
+        Some(timefilter::today_start_unix())
+    } else {
+        None
+    };
+    Ok(match (since_ts, today_ts) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    })
+}
+
+fn load_single_session_classification(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+) -> Result<Option<(archetype::SessionFeatures, archetype::Classification)>> {
+    let Some(raw) = db::session_raw_stats_exact(conn, session_id)? else {
+        return Ok(None);
+    };
+    let sids = [raw.session_id.as_str()];
+    let tool_map = db::session_tool_freqs(conn, &sids)?;
+    let freqs = tool_map.get(&raw.session_id);
+    let features = archetype::SessionFeatures::from_raw(raw, freqs);
+    let classification = archetype::classify(&features);
+    Ok(Some((features, classification)))
+}
+
 fn main() -> Result<()> {
     let cfg = config::load();
     let cli = Cli::parse();
 
     match cli.command {
         Commands::Init { shell, auto_embed } => {
-            // auto_embed flag overrides config if explicitly passed;
-            // otherwise respect config.ollama.auto_embed
             let do_embed = auto_embed || cfg.ollama.auto_embed;
             let snippet = match shell.as_str() {
                 "bash" => shell::bash_snippet(do_embed),
                 _ => shell::zsh_snippet(do_embed),
             };
-            print!("{}", snippet);
+            print!("{snippet}");
         }
 
         Commands::SessionId => {
@@ -252,25 +283,28 @@ fn main() -> Result<()> {
                 .map(|h| h.to_string_lossy().to_string())
                 .unwrap_or_default();
 
-            let cmd = redact::redact_command(&cmd);
-            let r = CommandRecord::new(
-                cmd, cwd, exit, duration, gap, shell_name, user, hostname, session,
-            );
-            let conn = db::open()?;
-            let command_id = db::insert(&conn, &r)?;
+            let redacted = redact::redact_command(&cmd);
+            let r = CommandRecord::from_input(RecordInput {
+                command: redacted,
+                cwd,
+                exit_code: exit,
+                duration_ms: duration,
+                gap_ms: gap,
+                shell: shell_name,
+                user,
+                hostname,
+                session_id: session,
+            });
             let steps = parse::parse_pipeline(&r.command);
-            if !steps.is_empty() {
-                db::insert_pipeline_steps(&conn, command_id, &steps)?;
-            }
+            let mut conn = db::open()?;
+            let command_id = db::insert_with_steps(&mut conn, &r, &steps)?;
 
             // Inline embedding — silently skip on any error so the hook never breaks
             if do_embed || cfg.ollama.auto_embed {
-                let url = cfg.ollama.url.clone();
-                let model = cfg.ollama.model.clone();
                 let text = embed::embed_text(&r.command, &r.cwd);
-                let client = embed::OllamaClient::new(&url, &model);
+                let client = embed::OllamaClient::new(&cfg.ollama.url, &cfg.ollama.model);
                 if let Ok(vec) = client.embed(&text) {
-                    let _ = db::insert_embedding(&conn, command_id, &model, &vec);
+                    let _ = db::insert_embedding(&conn, command_id, &cfg.ollama.model, &vec);
                 }
             }
         }
@@ -278,46 +312,55 @@ fn main() -> Result<()> {
         Commands::Log { limit, since, today, session, failures } => {
             let conn = db::open()?;
             let lim = limit.unwrap_or(cfg.display.log_limit);
+            let since_unix = resolve_since(since.as_deref(), today)?;
 
-            let mut records = if let Some(sid) = session {
-                db::recent_in_session(&conn, &sid, lim)?
-            } else if today {
-                let since_ts = timefilter::today_start_unix();
-                db::recent_since(&conn, since_ts, lim)?
-            } else if let Some(dur) = since {
-                let since_ts = timefilter::since_unix(&dur)
-                    .context("parsing --since duration")?;
-                db::recent_since(&conn, since_ts, lim)?
-            } else {
-                db::recent(&conn, lim)?
+            let resolved_sid = match session.as_deref() {
+                Some(prefix) => match db::resolve_session_id(&conn, prefix)? {
+                    Some(full) => Some(full),
+                    None => {
+                        display::print_log(&[]);
+                        return Ok(());
+                    }
+                },
+                None => None,
             };
-            if failures {
-                records.retain(|r| r.exit_code != 0);
-            }
+
+            let records = db::query_commands(
+                &conn,
+                &db::CommandFilter {
+                    session_id: resolved_sid.as_deref(),
+                    since_unix,
+                    pattern: None,
+                    failures_only: failures,
+                    ascending: false,
+                    limit: Some(lim),
+                },
+            )?;
             display::print_log(&records);
         }
 
         Commands::Search { pattern, limit, since, today } => {
             let conn = db::open()?;
-            let records = if today {
-                let since_ts = timefilter::today_start_unix();
-                db::search_since(&conn, &pattern, since_ts, limit)?
-            } else if let Some(dur) = since {
-                let since_ts = timefilter::since_unix(&dur)
-                    .context("parsing --since duration")?;
-                db::search_since(&conn, &pattern, since_ts, limit)?
-            } else {
-                db::search(&conn, &pattern, limit)?
-            };
+            let since_unix = resolve_since(since.as_deref(), today)?;
+            let records = db::query_commands(
+                &conn,
+                &db::CommandFilter {
+                    session_id: None,
+                    since_unix,
+                    pattern: Some(&pattern),
+                    failures_only: false,
+                    ascending: false,
+                    limit: Some(limit),
+                },
+            )?;
             display::print_log(&records);
         }
 
         Commands::Export { format } => {
             let conn = db::open()?;
-            let records = db::all(&conn)?;
             match format.as_str() {
-                "csv" => export_csv(&records)?,
-                _ => export_json(&records)?,
+                "csv" => export_csv(&conn)?,
+                _ => export_json(&conn)?,
             }
         }
 
@@ -338,27 +381,23 @@ fn main() -> Result<()> {
                     display::print_sessions(&sessions);
                 }
                 SessionCmd::Show { session_id, limit } => {
-                    let records = db::recent_in_session(&conn, &session_id, limit)?;
-                    display::print_session_timeline(&session_id, &records);
-                    // Archetype footer
-                    if let Some(raw) = db::session_raw_stats_one(&conn, &session_id)? {
-                        let sids = [raw.session_id.as_str()];
-                        let tool_map = db::session_tool_freqs(&conn, &sids)?;
-                        let freqs = tool_map.get(&raw.session_id).cloned().unwrap_or_default();
-                        let entropy = archetype::tool_entropy(&freqs);
-                        let cv = archetype::gap_cv(raw.gap_variance, raw.mean_gap_ms);
-                        let features = archetype::SessionFeatures {
-                            session_id:   raw.session_id,
-                            start_unix:   raw.start_unix,
-                            shell:        raw.shell,
-                            cmd_count:    raw.cmd_count,
-                            failure_rate: raw.failure_rate,
-                            mean_gap_ms:  raw.mean_gap_ms,
-                            max_gap_ms:   raw.max_gap_ms,
-                            gap_cv:       cv,
-                            tool_entropy: entropy,
-                        };
-                        let classification = archetype::classify(&features);
+                    let Some(full_sid) = db::resolve_session_id(&conn, &session_id)? else {
+                        display::print_session_timeline(&session_id, &[]);
+                        return Ok(());
+                    };
+                    let records = db::query_commands(
+                        &conn,
+                        &db::CommandFilter {
+                            session_id: Some(&full_sid),
+                            ascending: true,
+                            limit: Some(limit),
+                            ..Default::default()
+                        },
+                    )?;
+                    display::print_session_timeline(&full_sid, &records);
+                    if let Some((features, classification)) =
+                        load_single_session_classification(&conn, &full_sid)?
+                    {
                         display::print_session_archetype_summary(&features, &classification);
                     }
                 }
@@ -368,61 +407,31 @@ fn main() -> Result<()> {
                 }
                 SessionCmd::Archetype { limit, explain } => {
                     if let Some(sid_prefix) = explain {
-                        // Single-session explain mode
-                        let raw = db::session_raw_stats_one(&conn, &sid_prefix)?;
-                        match raw {
-                            None => {
-                                eprintln!("No session found matching prefix '{}'.", sid_prefix);
-                                std::process::exit(1);
-                            }
-                            Some(s) => {
-                                let sids = [s.session_id.as_str()];
-                                let tool_map = db::session_tool_freqs(&conn, &sids)?;
-                                let freqs = tool_map.get(&s.session_id).cloned().unwrap_or_default();
-                                let entropy = archetype::tool_entropy(&freqs);
-                                let cv = archetype::gap_cv(s.gap_variance, s.mean_gap_ms);
-                                let features = archetype::SessionFeatures {
-                                    session_id:   s.session_id,
-                                    start_unix:   s.start_unix,
-                                    shell:        s.shell,
-                                    cmd_count:    s.cmd_count,
-                                    failure_rate: s.failure_rate,
-                                    mean_gap_ms:  s.mean_gap_ms,
-                                    max_gap_ms:   s.max_gap_ms,
-                                    gap_cv:       cv,
-                                    tool_entropy: entropy,
-                                };
-                                let classification = archetype::classify(&features);
-                                display::print_archetype_explain(&features, &classification);
-                            }
-                        }
+                        let Some(full_sid) = db::resolve_session_id(&conn, &sid_prefix)? else {
+                            bail!("No session found matching prefix '{sid_prefix}'.");
+                        };
+                        let Some((features, classification)) =
+                            load_single_session_classification(&conn, &full_sid)?
+                        else {
+                            bail!("No session found matching prefix '{sid_prefix}'.");
+                        };
+                        display::print_archetype_explain(&features, &classification);
                     } else {
-                        // Table mode — fetch a larger corpus for stable baseline, slice for display
                         const BASELINE_CAP: usize = 500;
                         let all_raw = db::session_raw_stats(&conn, BASELINE_CAP)?;
-                        let all_sids: Vec<&str> = all_raw.iter().map(|s| s.session_id.as_str()).collect();
+                        let all_sids: Vec<&str> =
+                            all_raw.iter().map(|s| s.session_id.as_str()).collect();
                         let tool_map = db::session_tool_freqs(&conn, &all_sids)?;
 
-                        let all_pairs: Vec<_> = all_raw.into_iter().map(|s| {
-                            let freqs = tool_map.get(&s.session_id)
-                                .cloned()
-                                .unwrap_or_default();
-                            let entropy = archetype::tool_entropy(&freqs);
-                            let cv = archetype::gap_cv(s.gap_variance, s.mean_gap_ms);
-                            let features = archetype::SessionFeatures {
-                                session_id:   s.session_id,
-                                start_unix:   s.start_unix,
-                                shell:        s.shell,
-                                cmd_count:    s.cmd_count,
-                                failure_rate: s.failure_rate,
-                                mean_gap_ms:  s.mean_gap_ms,
-                                max_gap_ms:   s.max_gap_ms,
-                                gap_cv:       cv,
-                                tool_entropy: entropy,
-                            };
-                            let classification = archetype::classify(&features);
-                            (features, classification)
-                        }).collect();
+                        let all_pairs: Vec<_> = all_raw
+                            .into_iter()
+                            .map(|s| {
+                                let freqs = tool_map.get(&s.session_id);
+                                let features = archetype::SessionFeatures::from_raw(s, freqs);
+                                let classification = archetype::classify(&features);
+                                (features, classification)
+                            })
+                            .collect();
 
                         let baseline = archetype::compute_baseline(&all_pairs);
                         let display_pairs = &all_pairs[..limit.min(all_pairs.len())];
@@ -462,12 +471,12 @@ fn main() -> Result<()> {
             client.check_model().context("checking embedding model")?;
 
             let conn = db::open()?;
-            let pending = db::get_unembedded(&conn, limit)?;
+            let pending = db::get_unembedded(&conn, &model, limit)?;
             let total = pending.len();
             if total == 0 {
-                println!("All commands already embedded.");
+                println!("All commands already embedded for model '{model}'.");
             } else {
-                println!("Embedding {} commands with {} …", total, model);
+                println!("Embedding {total} commands with {model} …");
                 let mut done = 0usize;
                 let mut errors = 0usize;
                 for (command_id, command, cwd) in &pending {
@@ -476,15 +485,17 @@ fn main() -> Result<()> {
                         Ok(vec) => {
                             db::insert_embedding(&conn, *command_id, &model, &vec)?;
                             done += 1;
-                            eprint!("\r  {}/{} embedded", done, total);
+                            eprint!("\r  {done}/{total} embedded");
                         }
                         Err(e) => {
                             errors += 1;
-                            eprintln!("\r  [{}/{}] error embedding cmd {}: {}", done, total, command_id, e);
+                            eprintln!(
+                                "\r  [{done}/{total}] error embedding cmd {command_id}: {e}"
+                            );
                         }
                     }
                 }
-                eprintln!("\r  Done. {} embedded, {} errors.              ", done, errors);
+                eprintln!("\r  Done. {done} embedded, {errors} errors.              ");
             }
         }
 
@@ -497,16 +508,20 @@ fn main() -> Result<()> {
                 .context("embedding query — is Ollama running and model available?")?;
 
             let conn = db::open()?;
-            let corpus = db::get_all_embeddings(&conn)?;
+            let corpus = db::get_all_embeddings(&conn, &model)?;
             if corpus.is_empty() {
-                anyhow::bail!("No embeddings stored yet. Run `tapeworm embed` first.");
+                bail!(
+                    "No embeddings stored for model '{model}'. Run `tapeworm embed --model {model}` first."
+                );
             }
 
             let matches = semantic::top_k_similar(&query_vec, &corpus, limit);
             let ids: Vec<i64> = matches.iter().map(|(id, _)| *id).collect();
             let mut records = db::get_commands_by_ids(&conn, &ids)?;
             records.sort_by_key(|r| {
-                ids.iter().position(|id| Some(*id) == r.id).unwrap_or(usize::MAX)
+                ids.iter()
+                    .position(|id| Some(*id) == r.id)
+                    .unwrap_or(usize::MAX)
             });
             display::print_semantic_results(&records, &matches);
         }
@@ -518,76 +533,78 @@ fn main() -> Result<()> {
             display::print_taint(&pipelines, all);
         }
 
-        Commands::Config { action } => {
-            match action {
-                None => {
-                    let path = config::config_path();
-                    println!("Config file: {}", path.display());
-                    if path.exists() {
-                        println!("{}", std::fs::read_to_string(&path)?);
-                    } else {
-                        let created = config::init_default()?;
-                        println!("Created default config at {}", created.display());
-                        println!("{}", std::fs::read_to_string(&created)?);
-                    }
-                }
-                Some(ConfigCmd::Validate) => {
-                    let path = config::config_path();
-                    println!("Config file: {}", path.display());
-
-                    // Parse separately from load() so we can distinguish missing vs malformed
-                    let (parsed_cfg, parse_err) = if path.exists() {
-                        match std::fs::read_to_string(&path)
-                            .map_err(anyhow::Error::from)
-                            .and_then(|t| toml::from_str::<config::Config>(&t).map_err(Into::into))
-                        {
-                            Ok(c)  => (c, None),
-                            Err(e) => (config::Config::default(), Some(e.to_string())),
-                        }
-                    } else {
-                        println!("  (no config file — using built-in defaults)");
-                        (config::Config::default(), None)
-                    };
-
-                    if let Some(ref err) = parse_err {
-                        println!("  {} TOML parse error: {}", "✗".red(), err);
-                        std::process::exit(1);
-                    }
-
-                    let issues = config::validate(&parsed_cfg);
-                    if issues.is_empty() {
-                        println!("  {} config is valid", "✓".green());
-                    } else {
-                        for issue in &issues {
-                            match issue.severity {
-                                config::Severity::Error   =>
-                                    println!("  {} {}", "✗".red(), issue.message),
-                                config::Severity::Warning =>
-                                    println!("  {} {}", "⚠".yellow(), issue.message),
-                            }
-                        }
-                        let errors = issues.iter().filter(|i| i.severity == config::Severity::Error).count();
-                        if errors > 0 {
-                            std::process::exit(1);
-                        }
-                    }
-
-                    // Also show migration ledger state
-                    println!();
-                    println!("DB: {}", db::db_path().display());
-                    match db::open().and_then(|c| db::schema_versions(&c)) {
-                        Ok(versions) if versions.is_empty() =>
-                            println!("  migrations: ledger empty (DB not yet opened?)"),
-                        Ok(versions) => {
-                            for (v, ts) in &versions {
-                                println!("  {} v{} applied {}", "✓".green(), v, ts);
-                            }
-                        }
-                        Err(e) => println!("  {} could not read migration ledger: {}", "⚠".yellow(), e),
-                    }
+        Commands::Config { action } => match action {
+            None => {
+                let path = config::config_path();
+                println!("Config file: {}", path.display());
+                if path.exists() {
+                    println!("{}", std::fs::read_to_string(&path)?);
+                } else {
+                    let created = config::init_default()?;
+                    println!("Created default config at {}", created.display());
+                    println!("{}", std::fs::read_to_string(&created)?);
                 }
             }
-        }
+            Some(ConfigCmd::Validate) => {
+                let path = config::config_path();
+                println!("Config file: {}", path.display());
+
+                let parsed_cfg = if path.exists() {
+                    let text = std::fs::read_to_string(&path)?;
+                    match toml::from_str::<config::Config>(&text) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            println!("  {} TOML parse error: {e}", "✗".red());
+                            bail!("config validation failed");
+                        }
+                    }
+                } else {
+                    println!("  (no config file — using built-in defaults)");
+                    config::Config::default()
+                };
+
+                let issues = config::validate(&parsed_cfg);
+                let mut error_count = 0usize;
+                if issues.is_empty() {
+                    println!("  {} config is valid", "✓".green());
+                } else {
+                    for issue in &issues {
+                        match issue.severity {
+                            config::Severity::Error => {
+                                error_count += 1;
+                                println!("  {} {}", "✗".red(), issue.message);
+                            }
+                            config::Severity::Warning => {
+                                println!("  {} {}", "⚠".yellow(), issue.message);
+                            }
+                        }
+                    }
+                }
+
+                // Read-only migration ledger inspection (never creates DB or runs migrations)
+                println!();
+                println!("DB: {}", db::db_path().display());
+                match db::open_readonly() {
+                    Ok(None) => println!("  (database does not exist yet)"),
+                    Ok(Some(conn)) => match db::schema_versions(&conn) {
+                        Ok(versions) if versions.is_empty() => {
+                            println!("  migrations: ledger empty (pre-ledger DB)");
+                        }
+                        Ok(versions) => {
+                            for (v, ts) in &versions {
+                                println!("  {} v{v} applied {ts}", "✓".green());
+                            }
+                        }
+                        Err(e) => println!("  {} could not read migration ledger: {e}", "⚠".yellow()),
+                    },
+                    Err(e) => println!("  {} could not open DB read-only: {e}", "⚠".yellow()),
+                }
+
+                if error_count > 0 {
+                    bail!("config validation failed with {error_count} error(s)");
+                }
+            }
+        },
 
         Commands::DbPath => {
             println!("{}", db::db_path().display());
@@ -597,33 +614,85 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn export_json(records: &[CommandRecord]) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(records)?);
+/// Stream all records as a pretty-printed JSON array without buffering everything in RAM.
+fn export_json(conn: &rusqlite::Connection) -> Result<()> {
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    writeln!(out, "[")?;
+    let mut first = true;
+    db::for_each_command(conn, |r| {
+        if !first {
+            writeln!(out, ",")?;
+        }
+        first = false;
+        let json = serde_json::to_string_pretty(&r)?;
+        for (i, line) in json.lines().enumerate() {
+            if i > 0 {
+                writeln!(out)?;
+            }
+            write!(out, "  {line}")?;
+        }
+        Ok(())
+    })?;
+    if !first {
+        writeln!(out)?;
+    }
+    writeln!(out, "]")?;
+    out.flush()?;
     Ok(())
 }
 
-fn export_csv(records: &[CommandRecord]) -> Result<()> {
-    let mut wtr = csv::Writer::from_writer(std::io::stdout());
+/// Stream all records as CSV without buffering everything in RAM.
+fn export_csv(conn: &rusqlite::Connection) -> Result<()> {
+    let stdout = io::stdout();
+    let mut wtr = csv::Writer::from_writer(BufWriter::new(stdout.lock()));
     wtr.write_record([
         "id", "timestamp_unix", "timestamp_iso", "command", "cwd",
         "exit_code", "duration_ms", "gap_ms", "shell", "user", "hostname", "session_id",
     ])?;
-    for r in records {
+    db::for_each_command(conn, |r| {
         wtr.write_record([
             r.id.map(|i| i.to_string()).unwrap_or_default(),
             r.timestamp_unix.to_string(),
-            r.timestamp_iso.clone(),
-            r.command.clone(),
-            r.cwd.clone(),
+            r.timestamp_iso,
+            r.command,
+            r.cwd,
             r.exit_code.to_string(),
             r.duration_ms.to_string(),
             r.gap_ms.to_string(),
-            r.shell.clone(),
-            r.user.clone(),
-            r.hostname.clone(),
-            r.session_id.clone(),
+            r.shell,
+            r.user,
+            r.hostname,
+            r.session_id,
         ])?;
-    }
+        Ok(())
+    })?;
     wtr.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_accepts_hyphen_leading_cmd_in_record() {
+        let cli = Cli::try_parse_from([
+            "tapeworm", "record", "--cmd", "--help", "--cwd", "/tmp", "--exit", "-1",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Record { cmd, exit, .. } => {
+                assert_eq!(cmd, "--help");
+                assert_eq!(exit, -1);
+            }
+            _ => panic!("expected Record"),
+        }
+    }
+
+    #[test]
+    fn cli_rejects_invalid_shell_and_edge_type() {
+        assert!(Cli::try_parse_from(["tapeworm", "init", "--shell", "fish"]).is_err());
+        assert!(Cli::try_parse_from(["tapeworm", "graph", "--edge-type", "bogus"]).is_err());
+    }
 }

@@ -1,4 +1,4 @@
-/// Cosine similarity search over in-memory embedding corpus.
+//! Cosine similarity search over in-memory embedding corpus.
 
 /// Compute cosine similarity between two equal-length f32 vectors.
 /// Returns a value in [-1.0, 1.0] where 1.0 = identical direction.

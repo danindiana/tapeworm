@@ -1,41 +1,41 @@
-/// Scrub credential-like values from shell commands before they are stored.
-///
-/// The goal is best-effort: catch the most common patterns (passwords and tokens
-/// passed as flag arguments) without false-positives on benign content.  We never
-/// block recording — a command that looks fully opaque after redaction is still
-/// recorded, just with the sensitive token replaced by `<REDACTED>`.
-///
-/// ## Coverage
-///
-/// | Pattern                            | Example                            | Outcome                       |
-/// |------------------------------------|-------------------------------------|-------------------------------|
-/// | flag + space + value               | `mysql -p s3cr3t`                  | `mysql -p <REDACTED>`         |
-/// | flag=value                         | `curl --token=abc`                 | `curl --token=<REDACTED>`     |
-/// | concatenated short flag+value      | `mysql -ps3cr3t`                   | `mysql -p<REDACTED>`          |
-/// | env-var assignment                 | `API_KEY=xyz ./deploy.sh`          | `API_KEY=<REDACTED> ./deploy.sh` |
-/// | command-substitution value         | `curl --token $(cat /tmp/tok)`     | `curl --token <REDACTED>`     |
-/// | subshell-in-flag                   | `mysql -p$(echo s3cr3t)`           | `mysql -p<REDACTED>`          |
-///
-/// ## Known limitations
-///
-/// - `-p` is overloaded: `ssh -p 22` loses its port value. We err toward redaction.
-/// - Indirect references (`TOKEN=$(vault read …); curl --token $TOKEN`) are two
-///   separate commands; only the second can be caught if `$TOKEN` appears literally.
-/// - Double-indirection (`eval …`, here-strings) is undecidable without actually
-///   executing the shell — we don't attempt it.
-///
-/// ## Shell-side mitigation
-///
-/// - Prefix with a space + set `HISTIGNORE=" *"` to exclude from zsh/bash history
-///   (tapeworm also skips those — or can be configured to).
-/// - Use `read -rs SECRET` to avoid secrets appearing on the command line at all.
+//! Scrub credential-like values from shell commands before they are stored.
+//!
+//! The goal is best-effort: catch the most common patterns (passwords and tokens
+//! passed as flag arguments) without false-positives on benign content. We never
+//! block recording — a command that looks fully opaque after redaction is still
+//! recorded, just with the sensitive token replaced by `<REDACTED>`.
+//!
+//! ## Coverage
+//!
+//! | Pattern                            | Example                            | Outcome                       |
+//! |------------------------------------|-------------------------------------|-------------------------------|
+//! | flag + space + value               | `mysql -p s3cr3t`                  | `mysql -p <REDACTED>`         |
+//! | flag=value                         | `curl --token=abc`                 | `curl --token=<REDACTED>`     |
+//! | concatenated short flag+value      | `mysql -ps3cr3t`                   | `mysql -p<REDACTED>`          |
+//! | env-var assignment                 | `API_KEY=xyz ./deploy.sh`          | `API_KEY=<REDACTED> ./deploy.sh` |
+//! | command-substitution value         | `curl --token $(cat /tmp/tok)`     | `curl --token <REDACTED>`     |
+//! | subshell-in-flag                   | `mysql -p$(echo s3cr3t)`           | `mysql -p<REDACTED>`          |
+//!
+//! ## Known limitations
+//!
+//! - `-p` is overloaded: `ssh -p 22` loses its port value. We err toward redaction.
+//!   Uppercase `-P` (e.g. `scp -P 2222`, `xargs -P 4`) is NOT redacted.
+//! - Indirect references (`TOKEN=$(vault read …); curl --token $TOKEN`) are two
+//!   separate commands; only the second can be caught if `$TOKEN` appears literally.
+//! - Double-indirection (`eval …`, here-strings) is undecidable without actually
+//!   executing the shell — we don't attempt it.
+//!
+//! ## Shell-side mitigation
+//!
+//! - Prefix with a space + set `HISTIGNORE=" *"` / `setopt HIST_IGNORE_SPACE`
+//!   (tapeworm's shell hooks also skip leading-space commands).
+//! - Use `read -rs SECRET` to avoid secrets appearing on the command line at all.
 
-/// Flags whose next token (or concatenated suffix) is treated as a secret.
-const SECRET_FLAGS: &[&str] = &[
+/// Long flags (matched case-insensitively) whose next token or `=value` is a secret.
+const SECRET_LONG_FLAGS: &[&str] = &[
     "--password",
     "--passwd",
     "--pass",
-    "-p",
     "--secret",
     "--secret-key",
     "--secret-access-key",
@@ -52,6 +52,9 @@ const SECRET_FLAGS: &[&str] = &[
     "--client-secret",
 ];
 
+/// Short flags (matched case-sensitively) whose next token or concatenated suffix is a secret.
+const SECRET_SHORT_FLAGS: &[&str] = &["-p"];
+
 /// Substrings that, when found in the KEY part of a KEY=VALUE token, mark the
 /// VALUE for redaction.
 const SECRET_ENV_SUBSTRINGS: &[&str] = &[
@@ -60,96 +63,127 @@ const SECRET_ENV_SUBSTRINGS: &[&str] = &[
     "CLIENT_SECRET",
 ];
 
-// Pre-computed set of 2-char short flags (e.g. "-p") for the concatenated check.
-// We avoid a heap allocation at call time by checking the slice directly.
+fn is_secret_flag(s: &str) -> bool {
+    if s.starts_with("--") {
+        let lower = s.to_ascii_lowercase();
+        SECRET_LONG_FLAGS.iter().any(|f| *f == lower)
+    } else {
+        SECRET_SHORT_FLAGS.contains(&s)
+    }
+}
+
 fn is_2char_secret_flag(s: &str) -> bool {
-    SECRET_FLAGS.iter().any(|f| f.len() == 2 && *f == s)
+    SECRET_SHORT_FLAGS.contains(&s)
+}
+
+#[derive(Debug, PartialEq)]
+enum Segment {
+    Word(String),
+    Whitespace(String),
+    Operator(String),
 }
 
 pub fn redact_command(cmd: &str) -> String {
-    let tokens = tokenize(cmd);
-    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+    let segments = tokenize(cmd);
+    let mut out = String::with_capacity(cmd.len());
     let mut redact_next = false;
 
-    'token: for token in &tokens {
-        // ── The previous token was a credential flag: redact whatever this is ──
-        if redact_next {
-            out.push("<REDACTED>".to_string());
-            redact_next = false;
-            continue;
-        }
-
-        // ── flag=value  (long flags: --token=abc, --password=s3cr3t) ──
-        if let Some((flag, _value)) = token.split_once('=') {
-            let flag_lower = flag.to_ascii_lowercase();
-            if SECRET_FLAGS.iter().any(|f| *f == flag_lower) {
-                out.push(format!("{flag}=<REDACTED>"));
-                continue 'token;
-            }
-            // ── env-var assignment: API_KEY=xyz or export MY_TOKEN=abc ──
-            if !flag.starts_with('-') {
-                let key_upper = flag.to_ascii_uppercase();
-                if SECRET_ENV_SUBSTRINGS.iter().any(|s| key_upper.contains(s)) {
-                    out.push(format!("{flag}=<REDACTED>"));
-                    continue 'token;
+    for seg in &segments {
+        match seg {
+            Segment::Whitespace(ws) => {
+                if ws.contains('\n') || ws.contains('\r') {
+                    redact_next = false;
                 }
+                out.push_str(ws);
+            }
+            Segment::Operator(op) => {
+                redact_next = false;
+                out.push_str(op);
+            }
+            Segment::Word(token) => {
+                // ── The previous token was a credential flag: redact whatever this is ──
+                if redact_next {
+                    out.push_str("<REDACTED>");
+                    redact_next = false;
+                    continue;
+                }
+
+                // ── flag=value  (e.g. --token=abc, -p=s3cr3t, API_KEY=xyz) ──
+                if let Some((flag, _value)) = token.split_once('=') {
+                    if is_secret_flag(flag) {
+                        out.push_str(flag);
+                        out.push_str("=<REDACTED>");
+                        continue;
+                    }
+                    // ── env-var assignment: API_KEY=xyz or export MY_TOKEN=abc ──
+                    if !flag.starts_with('-') {
+                        let key_upper = flag.to_ascii_uppercase();
+                        if SECRET_ENV_SUBSTRINGS.iter().any(|s| key_upper.contains(s)) {
+                            out.push_str(flag);
+                            out.push_str("=<REDACTED>");
+                            continue;
+                        }
+                    }
+                }
+
+                // ── Concatenated short flag+value: -ps3cr3t or -p$(echo x) ──
+                // UTF-8 safe and case-sensitive (-p matches, -P does not).
+                if token.starts_with('-') && !token.starts_with("--") {
+                    let mut chars = token.chars();
+                    if let (Some('-'), Some(flag_ch), Some(_)) =
+                        (chars.next(), chars.next(), chars.next())
+                    {
+                        let candidate = format!("-{flag_ch}");
+                        if is_2char_secret_flag(&candidate) {
+                            out.push_str(&candidate);
+                            out.push_str("<REDACTED>");
+                            continue;
+                        }
+                    }
+                }
+
+                // ── Standalone flag: next token is the value ──
+                if is_secret_flag(token) {
+                    out.push_str(token);
+                    redact_next = true;
+                    continue;
+                }
+
+                out.push_str(token);
             }
         }
-
-        // ── Concatenated short flag+value: -ps3cr3t  or  -p$(echo x) ──
-        // A token like "-pFOO" where "-p" is a known 2-char secret flag.
-        if token.len() > 2 && token.starts_with('-') && !token.starts_with("--") {
-            let candidate_flag = &token[..2];
-            if is_2char_secret_flag(&candidate_flag.to_ascii_lowercase()) {
-                // Preserve the flag prefix, redact the rest.
-                out.push(format!("{}<REDACTED>", candidate_flag));
-                continue 'token;
-            }
-        }
-
-        // ── Standalone flag: next token is the value ──
-        let token_lower = token.to_ascii_lowercase();
-        if SECRET_FLAGS.iter().any(|f| *f == token_lower) {
-            out.push(token.clone());
-            redact_next = true;
-            continue 'token;
-        }
-
-        out.push(token.clone());
     }
 
-    out.join(" ")
+    out
 }
 
-/// Tokenize a shell command into words.
+/// Tokenize a shell command into words, whitespace, and top-level control operators,
+/// preserving exact original spacing and newlines.
 ///
-/// Differences from a naive `split_whitespace`:
 /// - Quoted spans (single or double) are kept together.
-/// - `$(...)` subshells are kept as a single token — depth-tracking prevents
-///   `$(cat /tmp/token)` from being split into `$(cat` and `/tmp/token)`.
-/// - Backslash escapes are preserved verbatim.
-///
-/// We intentionally do *not* handle every POSIX shell construct (process
-/// substitution `<(...)`, arithmetic `$((...))`, heredocs, etc.).  The goal is
-/// to correctly tokenize the patterns that most commonly carry credentials.
-///
-/// Backtick nesting: POSIX requires `\`` to escape a backtick inside a backtick
-/// span.  Our backslash-escape handler consumes `\`` as an ordinary escaped
-/// character, so `in_backtick` is never toggled by it — nested backticks are
-/// handled correctly without an explicit depth counter.
-fn tokenize(s: &str) -> Vec<String> {
-    let mut tokens: Vec<String> = Vec::new();
+/// - Backslash escapes are respected outside single quotes (in POSIX, backslashes
+///   inside single quotes are literal).
+/// - `$(...)` subshells and `` `...` `` backtick spans are kept atomic.
+fn tokenize(s: &str) -> Vec<Segment> {
+    let mut segments: Vec<Segment> = Vec::new();
     let mut current = String::new();
     let mut in_single = false;
     let mut in_double = false;
-    let mut in_backtick = false;           // inside `…` command substitution
-    let mut subshell_depth: usize = 0;    // depth inside $(…) / (…)
+    let mut in_backtick = false;
+    let mut subshell_depth: usize = 0;
     let mut chars = s.chars().peekable();
 
+    let flush_word = |segments: &mut Vec<Segment>, current: &mut String| {
+        if !current.is_empty() {
+            segments.push(Segment::Word(std::mem::take(current)));
+        }
+    };
+
     while let Some(ch) = chars.next() {
+        let top_level = !in_single && !in_double && !in_backtick && subshell_depth == 0;
         match ch {
-            // ── Backslash escape — consumes next char verbatim (handles \` inside backticks) ──
-            '\\' => {
+            // ── Backslash escape — NOT active inside single quotes (POSIX) ──
+            '\\' if !in_single => {
                 current.push(ch);
                 if let Some(next) = chars.next() {
                     current.push(next);
@@ -166,9 +200,6 @@ fn tokenize(s: &str) -> Vec<String> {
                 current.push(ch);
             }
             // ── Backtick: toggle legacy command substitution span ──
-            // Single-quoted backticks are literal and handled by the '\'' arm above.
-            // Inside double-quotes, backticks ARE still command substitutions (POSIX),
-            // so we track them there too.
             '`' if !in_single => {
                 in_backtick = !in_backtick;
                 current.push(ch);
@@ -178,7 +209,7 @@ fn tokenize(s: &str) -> Vec<String> {
                 current.push(ch);
                 if chars.peek() == Some(&'(') {
                     subshell_depth += 1;
-                    current.push(chars.next().unwrap()); // consume '('
+                    current.push(chars.next().unwrap());
                 }
             }
             // ── Open paren outside quotes: bare subshell grouping (…) ──
@@ -187,23 +218,44 @@ fn tokenize(s: &str) -> Vec<String> {
                 current.push(ch);
             }
             // ── Close paren: exit subshell depth ──
-            ')' if subshell_depth > 0 => {
+            ')' if !in_single && subshell_depth > 0 => {
                 subshell_depth -= 1;
                 current.push(ch);
             }
-            // ── Whitespace: token boundary (only at top level) ──
-            ' ' | '\t' if !in_single && !in_double && !in_backtick && subshell_depth == 0 => {
-                if !current.is_empty() {
-                    tokens.push(std::mem::take(&mut current));
+            // ── Whitespace at top level (including newlines) ──
+            ' ' | '\t' | '\n' | '\r' if top_level => {
+                flush_word(&mut segments, &mut current);
+                let mut ws = String::new();
+                ws.push(ch);
+                while matches!(chars.peek(), Some(' ' | '\t' | '\n' | '\r')) {
+                    ws.push(chars.next().unwrap());
                 }
+                segments.push(Segment::Whitespace(ws));
+            }
+            // ── Top-level shell operators break `redact_next` ──
+            ';' if top_level => {
+                flush_word(&mut segments, &mut current);
+                segments.push(Segment::Operator(";".to_string()));
+            }
+            '|' if top_level => {
+                flush_word(&mut segments, &mut current);
+                if chars.peek() == Some(&'|') {
+                    chars.next();
+                    segments.push(Segment::Operator("||".to_string()));
+                } else {
+                    segments.push(Segment::Operator("|".to_string()));
+                }
+            }
+            '&' if top_level && chars.peek() == Some(&'&') => {
+                flush_word(&mut segments, &mut current);
+                chars.next();
+                segments.push(Segment::Operator("&&".to_string()));
             }
             _ => current.push(ch),
         }
     }
-    if !current.is_empty() {
-        tokens.push(current);
-    }
-    tokens
+    flush_word(&mut segments, &mut current);
+    segments
 }
 
 #[cfg(test)]
@@ -251,17 +303,39 @@ mod tests {
     }
 
     #[test]
+    fn preserves_whitespace_and_newlines() {
+        let cmd = "echo   hello\tworld\nls -la";
+        assert_eq!(redact_command(cmd), cmd);
+    }
+
+    #[test]
+    fn multiline_env_assignment_only_redacts_value() {
+        let cmd = "API_KEY=supersecret\ncargo build";
+        assert_eq!(redact_command(cmd), "API_KEY=<REDACTED>\ncargo build");
+    }
+
+    #[test]
     fn nothing_after_flag() {
-        // Flag at end of command — no crash, flag preserved as-is
         let out = redact_command("cmd --password");
         assert_eq!(out, "cmd --password");
     }
 
-    // ── Concatenated short flag+value ────────────────────────────────────────
+    #[test]
+    fn operator_resets_redact_next() {
+        assert_eq!(
+            redact_command("cmd --password; ls -la"),
+            "cmd --password; ls -la"
+        );
+        assert_eq!(
+            redact_command("cmd --password | grep foo"),
+            "cmd --password | grep foo"
+        );
+    }
+
+    // ── Concatenated short flag+value & UTF-8 / case safety ──────────────────
 
     #[test]
     fn concatenated_short_flag_plain_value() {
-        // `mysql -ps3cr3t` — no space between flag and secret
         assert_eq!(
             redact_command("mysql -u root -ps3cr3t -h localhost"),
             "mysql -u root -p<REDACTED> -h localhost"
@@ -270,16 +344,42 @@ mod tests {
 
     #[test]
     fn concatenated_short_flag_subshell() {
-        // `mysql -p$(echo s3cr3t)` — subshell glued directly to flag
         let out = redact_command("mysql -p$(echo s3cr3t) -h localhost");
         assert_eq!(out, "mysql -p<REDACTED> -h localhost");
+    }
+
+    #[test]
+    fn uppercase_p_flag_not_redacted() {
+        assert_eq!(
+            redact_command("scp -P 2222 file user@host:/tmp"),
+            "scp -P 2222 file user@host:/tmp"
+        );
+        assert_eq!(
+            redact_command("xargs -P4 -I{} echo {}"),
+            "xargs -P4 -I{} echo {}"
+        );
+    }
+
+    #[test]
+    fn multibyte_utf8_after_hyphen_does_not_panic() {
+        assert_eq!(redact_command("echo -é"), "echo -é");
+        assert_eq!(redact_command("echo -—test"), "echo -—test");
+    }
+
+    // ── Backslash inside single quotes ───────────────────────────────────────
+
+    #[test]
+    fn backslash_in_single_quotes_does_not_bypass_redaction() {
+        assert_eq!(
+            redact_command(r"echo 'foo\' --token secret123"),
+            r"echo 'foo\' --token <REDACTED>"
+        );
     }
 
     // ── $(...) tokenizer — multi-word subshells stay atomic ─────────────────
 
     #[test]
     fn subshell_value_with_args() {
-        // `$(cat /tmp/token)` must be a single token so the whole thing is redacted
         assert_eq!(
             redact_command("curl --token $(cat /tmp/token) https://api.example.com"),
             "curl --token <REDACTED> https://api.example.com"
@@ -288,7 +388,6 @@ mod tests {
 
     #[test]
     fn subshell_value_nested() {
-        // Nested subshell: `$(vault kv get -field=token secret/myapp)`
         assert_eq!(
             redact_command("curl --token $(vault kv get -field=token secret/myapp) https://host"),
             "curl --token <REDACTED> https://host"
@@ -297,7 +396,6 @@ mod tests {
 
     #[test]
     fn subshell_value_quoted() {
-        // Double-quoted subshell: --token "$(cat /tmp/token)"
         assert_eq!(
             redact_command(r#"curl --token "$(cat /tmp/token)" https://api.example.com"#),
             "curl --token <REDACTED> https://api.example.com"
@@ -308,7 +406,6 @@ mod tests {
 
     #[test]
     fn backtick_space_separated() {
-        // `--token `cat /tmp/token`` — the backtick span must stay as one token
         assert_eq!(
             redact_command("curl --token `cat /tmp/token` https://api.example.com"),
             "curl --token <REDACTED> https://api.example.com"
@@ -317,8 +414,6 @@ mod tests {
 
     #[test]
     fn backtick_concatenated_to_flag() {
-        // `-p`cat /tmp/pass`` — no space; handled by prefix-match (was already working,
-        // but verify the backtick state machine doesn't interfere)
         assert_eq!(
             redact_command("mysql -p`cat /tmp/pass` -h localhost"),
             "mysql -p<REDACTED> -h localhost"
@@ -327,7 +422,6 @@ mod tests {
 
     #[test]
     fn backtick_with_args_inside() {
-        // Multi-word command inside backticks: `vault kv get -field=token secret/app`
         assert_eq!(
             redact_command("curl --token `vault kv get -field=token secret/app` https://host"),
             "curl --token <REDACTED> https://host"
@@ -336,9 +430,6 @@ mod tests {
 
     #[test]
     fn backtick_escaped_inside_does_not_close() {
-        // \` inside a backtick span is an escaped backtick (POSIX nesting),
-        // not a closing delimiter — the span should continue.
-        // Outer form: --token `echo \`whoami\`` (double-escaped in Rust string)
         let cmd = "curl --token `echo \\`whoami\\`` https://host";
         let out = redact_command(cmd);
         assert_eq!(out, "curl --token <REDACTED> https://host");
@@ -348,8 +439,6 @@ mod tests {
 
     #[test]
     fn p_flag_overload_ssh_port() {
-        // Acknowledged false positive: ssh -p 22 loses port value.
-        // We accept this — erring toward redaction.
         let out = redact_command("ssh -p 22 user@host");
         assert_eq!(out, "ssh -p <REDACTED> user@host");
     }
