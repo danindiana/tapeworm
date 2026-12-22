@@ -4,14 +4,14 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-pub const DEFAULT_MODEL: &str = "nomic-embed-text";
-pub const DEFAULT_URL: &str = "http://localhost:11434";
+pub(crate) const DEFAULT_MODEL: &str = "nomic-embed-text";
+pub(crate) const DEFAULT_URL: &str = "http://localhost:11434";
 /// Default batch size for `/api/embed` array requests.
-pub const DEFAULT_BATCH_SIZE: usize = 64;
+pub(crate) const DEFAULT_BATCH_SIZE: usize = 64;
 
-pub struct OllamaClient {
+pub(crate) struct OllamaClient {
     base_url: String,
-    pub model: String,
+    model: String,
     agent: ureq::Agent,
 }
 
@@ -29,7 +29,7 @@ struct EmbedResponse {
 }
 
 impl OllamaClient {
-    pub fn new(base_url: &str, model: &str) -> Self {
+    pub(crate) fn new(base_url: &str, model: &str) -> Self {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             model: model.to_string(),
@@ -40,7 +40,7 @@ impl OllamaClient {
     }
 
     /// Generate embeddings for a batch of texts in a single HTTP round-trip.
-    pub fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+    pub(crate) fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(vec![]);
         }
@@ -69,7 +69,7 @@ impl OllamaClient {
     }
 
     /// Generate an embedding for a single text string.
-    pub fn embed(&self, text: &str) -> Result<Vec<f32>> {
+    pub(crate) fn embed(&self, text: &str) -> Result<Vec<f32>> {
         let batch = self.embed_batch(&[text.to_string()])?;
         batch
             .into_iter()
@@ -78,7 +78,7 @@ impl OllamaClient {
     }
 
     /// Verify the model is available; return its name on success.
-    pub fn check_model(&self) -> Result<String> {
+    pub(crate) fn check_model(&self) -> Result<String> {
         let url = format!("{}/api/tags", self.base_url);
         #[derive(Deserialize)]
         struct TagsResp {
@@ -114,19 +114,19 @@ impl OllamaClient {
 }
 
 /// Build the text that gets embedded for a command record.
-pub fn embed_text(command: &str, cwd: &str) -> String {
+pub(crate) fn embed_text(command: &str, cwd: &str) -> String {
     format!("shell command: {} | directory: {}", command, cwd)
 }
 
 // --- Byte serialization for SQLite BLOB storage ---
 
 /// Serialize an `f32` slice as little-endian bytes.
-pub fn vec_to_blob(v: &[f32]) -> Vec<u8> {
+pub(crate) fn vec_to_blob(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
 }
 
 /// Deserialize an `f32` vec from little-endian bytes.
-pub fn blob_to_vec(b: &[u8]) -> Vec<f32> {
+pub(crate) fn blob_to_vec(b: &[u8]) -> Vec<f32> {
     b.as_chunks::<4>()
         .0
         .iter()

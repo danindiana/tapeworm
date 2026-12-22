@@ -31,6 +31,7 @@ from urllib.parse import quote
 
 DEFAULT_DB = Path.home() / ".local" / "share" / "tapeworm" / "history.db"
 MAX_ROWS = 500  # hard cap — prevent accidental full-table dumps
+MAX_QUERY_VM_STEPS = 2_000_000  # hard cap on SQLite VM steps per query (prevents CTE DoS)
 
 # ---------------------------------------------------------------------------
 # DB & validation helpers
@@ -50,47 +51,121 @@ def _connect(path: Path | None = None) -> sqlite3.Connection:
         raise FileNotFoundError(f"tapeworm DB not found: {db}")
     quoted = quote(str(db.resolve()), safe="/:")
     uri = f"file:{quoted}?mode=ro"
-    return sqlite3.connect(uri, uri=True, timeout=5.0, check_same_thread=False)
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0, check_same_thread=False)
+    conn.execute("PRAGMA query_only = ON")
+    return conn
 
 
 _SAFE_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _FORBIDDEN = re.compile(
-    r"\b(INSERT|UPDATE|DELETE|REPLACE|DROP|CREATE|ALTER|ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|ANALYZE)\b",
+    r"\b(INSERT|UPDATE|DELETE|REPLACE|DROP|CREATE|ALTER|ATTACH|DETACH|"
+    r"PRAGMA(?:_[A-Za-z0-9_]+)?|VACUUM|REINDEX|ANALYZE|LOAD_EXTENSION)\b",
     re.IGNORECASE,
 )
 
 # Single-pass lexer matching (in priority order):
 #   1. single-quoted string literals (with '' escapes)
-#   2. -- line comments
-#   3. /* ... */ block comments
+#   2. double-quoted identifiers (with "" escapes)
+#   3. bracketed [ident] and backticked `ident` SQLite identifiers
+#   4. -- line comments
+#   5. /* ... */ block comments
 _SQL_LEX = re.compile(
     r"(?P<str>'(?:[^']|'')*')"
+    r'|(?P<ident>"(?:[^"]|"")*")'
+    r"|(?P<bracket>\[[^\]]*\])"
+    r"|(?P<backtick>`(?:[^`]|``)*`)"
     r"|(?P<line_comment>--[^\n]*)"
     r"|(?P<block_comment>/\*[\s\S]*?\*/)"
 )
+
+_ALLOWED_AUTHORIZER_ACTIONS = frozenset(
+    {
+        sqlite3.SQLITE_SELECT,
+        sqlite3.SQLITE_READ,
+        sqlite3.SQLITE_FUNCTION,
+        getattr(sqlite3, "SQLITE_RECURSIVE", 33),
+    }
+)
+
+
+def _readonly_authorizer(
+    action: int,
+    arg1: str | None,
+    arg2: str | None,
+    db_name: str | None,
+    trigger_name: str | None,
+) -> int:
+    """SQLite C-level authorizer enforcing pure read-only SELECT execution."""
+    if action == sqlite3.SQLITE_FUNCTION and arg2 and arg2.lower() == "load_extension":
+        return sqlite3.SQLITE_DENY
+    if action in _ALLOWED_AUTHORIZER_ACTIONS:
+        return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
+
 
 _SHORT_P_TOOLS = (
     r"(?:mysql|mysqldump|mysqladmin|psql|mongo|mongosh|redis-cli|"
     r"smbclient|7z|7za|7zr|zip|unzip|rdesktop|xfreerdp|curlftpfs|sshpass)"
 )
-_SHORT_P_TOOL_RE = re.compile(rf"(?:^|[;&|]\s*)(?:sudo\s+)?(?:/\S*/)?{_SHORT_P_TOOLS}\b")
+_SHORT_P_TOOL_RE = re.compile(
+    rf"(?:^|[;&|]\s*)(?:(?:sudo|env|doas|nohup|time|command)\s+"
+    rf"(?:-(?:[ughprtCTUDRncks]|-user|-group|-unset|-chdir)\s+\S+\s+|-\S+\s+|\w+=\S+\s+)*)*"
+    rf"(?:\\)?(?:/\S*/)?{_SHORT_P_TOOLS}\b"
+)
 _SHORT_P_FLAG_RE = re.compile(r"(\s-p)(\s+[^\s'\";&|]+|[^\s'\";&|]+)")
+
+_LONG_SECRET_FLAGS = (
+    r"--(?:password|passwd|pass|passphrase|pwd|secret|secret-key|secret-access-key|"
+    r"token|session-token|refresh-token|access-token|api-token|jwt|credential|credentials|"
+    r"api-key|apikey|auth|auth-token|bearer|oauth2-bearer|private-key|signing-key|"
+    r"signing-secret|webhook-secret|master-key|encryption-key|access-key|access-key-id|"
+    r"client-secret|client-key)"
+)
+
+_SENSITIVE_QUERY_KEYS = (
+    r"token|access_token|refresh_token|id_token|api_key|apikey|key|secret|"
+    r"client_secret|password|passwd|pwd|auth|sig|signature|"
+    r"x-amz-signature|x-amz-security-token|x-amz-credential"
+)
 
 # Defence-in-depth output scrubber for confidentiality (M2, N5): catches legacy
 # unredacted credentials before cells are sent to an LLM client.
 _SCRUB_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # URL userinfo: scheme://user:pass@host
     (re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://[^/\s:@\"']+:)(?:[^/\s@\"']+)@"), r"\1<REDACTED>@"),
-    # -u / --user user:pass
-    (re.compile(r"((?:--user(?:info)?|-u)(?:=|\s+)['\"]?[^:\s\"']+:)[^'\"\s]+"), r"\1<REDACTED>"),
-    # Sensitive env vars (MYSQL_PWD, *_KEY, *_SECRET, *_TOKEN, *_PASSWORD)
+    # Sensitive URL query params: ?password=... / &api_key=...
     (
         re.compile(
-            r"\b([A-Za-z_][A-Za-z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|APIKEY|"
-            r"AUTH|BEARER|PRIVATE_KEY|ACCESS_KEY|SIGNING_KEY|CLIENT_SECRET|_PWD|_KEY)=)[^\s'\"&;|]+",
+            rf"([?&](?:{_SENSITIVE_QUERY_KEYS})=)[^&\s'\"#;]+",
             re.IGNORECASE,
         ),
         r"\1<REDACTED>",
+    ),
+    # Long secret flags: --token=secret / --password secret / --api-key "secret"
+    (
+        re.compile(
+            rf"({_LONG_SECRET_FLAGS}(?:=|\s+))(?:'[^']*'|\"[^\"]*\"|[^\s'\"&;|]+)",
+            re.IGNORECASE,
+        ),
+        r"\1<REDACTED>",
+    ),
+    # -u / -U / --user / --userinfo / --proxy-user user:pass (spaced, `=`, or concatenated `-uuser:pass`)
+    (
+        re.compile(
+            r"((?:--(?:proxy-user|user(?:info)?)(?:=|\s+)|-[uU](?:\s+)?)(?:['\"])?[^:\s\"']+:)[^'\"\s]+"
+        ),
+        r"\1<REDACTED>",
+    ),
+    # Sensitive env vars (including bare PASSWORD=, SECRET=, TOKEN=, API_KEY=, *_PWD=, *_KEY=; excludes PWD=/OLDPWD=)
+    (
+        re.compile(
+            r"\b(?!(?:OLD)?PWD=)([A-Za-z_][A-Za-z0-9_]*(?:PASSWORD|PASSWD|PASSPHRASE|SECRET|TOKEN|"
+            r"API_KEY|APIKEY|AUTH|BEARER|PRIVATE_KEY|ACCESS_KEY|SIGNING_KEY|CLIENT_SECRET|_PASS|_PWD|_KEY)|"
+            r"(?:PASSWORD|PASSWD|PASSPHRASE|SECRET|TOKEN|API_KEY|APIKEY|AUTH|BEARER|PRIVATE_KEY|"
+            r"ACCESS_KEY|SIGNING_KEY|CLIENT_SECRET|PGPWD|PASS))=[^\s'\"&;|]+",
+            re.IGNORECASE,
+        ),
+        r"\1=<REDACTED>",
     ),
     # Sensitive HTTP headers (Authorization / Proxy-Authorization / X-Api-Key / Cookie)
     (
@@ -101,7 +176,10 @@ _SCRUB_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         r"\1<REDACTED>",
     ),
     (
-        re.compile(r"((?:x-api-key|x-auth-token|cookie|set-cookie)\s*:\s*)[^'\"\r\n]+", re.IGNORECASE),
+        re.compile(
+            r"((?:x-api-key|x-auth-token|x-access-token|x-secret-key|cookie|set-cookie)\s*:\s*)[^'\"\r\n]+",
+            re.IGNORECASE,
+        ),
         r"\1<REDACTED>",
     ),
     # Known high-specificity token prefixes & JWTs
@@ -143,11 +221,17 @@ def _scrub_cell(value: Any) -> str:
 
 
 def _strip_literals_and_comments(sql: str) -> str:
-    """Replace string literals with `''` and SQL comments with spaces in one pass."""
+    """Replace string literals with `''`, quoted idents with `""`, and SQL comments with spaces."""
 
     def _repl(match: re.Match[str]) -> str:
         if match.group("str") is not None:
             return "''"
+        if (
+            match.group("ident") is not None
+            or match.group("bracket") is not None
+            or match.group("backtick") is not None
+        ):
+            return '""'
         return " "
 
     return _SQL_LEX.sub(_repl, sql)
@@ -158,6 +242,10 @@ def _validate_select(sql: str) -> str | None:
     cleaned = _strip_literals_and_comments(sql).strip()
     if not cleaned:
         return "Only SELECT (and CTEs starting with WITH ... SELECT) are permitted."
+
+    # Reject unclosed block comments or unmatched quotes that survived lexing.
+    if "/*" in cleaned or "*/" in cleaned:
+        return "Unclosed or malformed SQL comment is not permitted."
 
     body = cleaned[:-1].rstrip() if cleaned.endswith(";") else cleaned
     if ";" in body:
@@ -181,7 +269,7 @@ def _clamp_limit(raw: Any, default: int = 20, maximum: int = 200) -> int:
 
 
 def _fmt_rows(description, rows, *, truncated: bool = False, scrub: bool = True) -> str:
-    if not rows:
+    if not rows or not description:
         return "(no rows)"
     cols = [d[0] for d in description]
     rendered = [
@@ -254,6 +342,14 @@ def _execute_tool(db_path: Path, name: str, arguments: dict[str, Any]) -> str:
             err = _validate_select(sql)
             if err:
                 return f"ERROR: {err}"
+            conn.set_authorizer(_readonly_authorizer)
+            steps = [0]
+
+            def _progress_guard() -> int:
+                steps[0] += 10_000
+                return 1 if steps[0] > MAX_QUERY_VM_STEPS else 0
+
+            conn.set_progress_handler(_progress_guard, 10_000)
             cur = conn.execute(sql, params)
             rows = cur.fetchmany(MAX_ROWS + 1)
             truncated = len(rows) > MAX_ROWS

@@ -21,43 +21,43 @@ use crate::db::SessionRawStats;
 use std::collections::HashMap;
 
 // Single source of truth for classification thresholds (shared with `display::print_archetype_explain`).
-pub const MIN_CMDS: i64 = 3;
-pub const DEBUGGING_FAILURE_RATE: f64 = 0.35;
-pub const BURST_MAX_GAP_MS: f64 = 2_500.0;
-pub const BURST_MIN_CMDS: i64 = 5;
+pub(crate) const MIN_CMDS: i64 = 3;
+pub(crate) const DEBUGGING_FAILURE_RATE: f64 = 0.35;
+pub(crate) const BURST_MAX_GAP_MS: f64 = 2_500.0;
+pub(crate) const BURST_MIN_CMDS: i64 = 5;
 /// Fixed reference cardinality for normalized Shannon entropy: log2(16) = 4.0 bits.
-pub const ENTROPY_REF_TOOLS: f64 = 16.0;
+pub(crate) const ENTROPY_REF_TOOLS: f64 = 16.0;
 /// Boundary between Focused (< 0.45, ~<1.8 bits) and Exploratory (>= 0.45 AND >= 4 unique tools).
-pub const FOCUSED_MAX_ENTROPY: f64 = 0.45;
-pub const EXPLORATORY_MIN_UNIQUE_TOOLS: usize = 4;
-pub const INTERRUPTED_GAP_MS: i64 = 300_000;
+pub(crate) const FOCUSED_MAX_ENTROPY: f64 = 0.45;
+pub(crate) const EXPLORATORY_MIN_UNIQUE_TOOLS: usize = 4;
+pub(crate) const INTERRUPTED_GAP_MS: i64 = 300_000;
 
 /// Per-session features used for classification.
 #[derive(Debug, Clone)]
-pub struct SessionFeatures {
-    pub session_id: String,
-    pub start_unix: i64,
-    pub shell: String,
-    pub cmd_count: i64,
+pub(crate) struct SessionFeatures {
+    pub(crate) session_id: String,
+    pub(crate) start_unix: i64,
+    pub(crate) shell: String,
+    pub(crate) cmd_count: i64,
     /// Fraction of commands with non-zero exit code.
-    pub failure_rate: f64,
+    pub(crate) failure_rate: f64,
     /// Average gap_ms across commands where gap_ms > 0.
     /// 0.0 means no gap data was recorded.
-    pub mean_gap_ms: f64,
+    pub(crate) mean_gap_ms: f64,
     /// Maximum single gap in the session.
-    pub max_gap_ms: i64,
+    pub(crate) max_gap_ms: i64,
     /// Coefficient of variation of positive gap_ms values (stddev / mean).
-    pub gap_cv: f64,
+    pub(crate) gap_cv: f64,
     /// Number of distinct tools observed in `pipeline_steps` for this session.
-    pub unique_tools: usize,
+    pub(crate) unique_tools: usize,
     /// Fixed-reference normalized Shannon entropy in `[0.0, 1.0]`.
     /// `None` if no pipeline steps were recorded; `Some(0.0)` for a single-tool session.
-    pub tool_entropy: Option<f64>,
+    pub(crate) tool_entropy: Option<f64>,
 }
 
 impl SessionFeatures {
     /// Assemble [`SessionFeatures`] from raw SQL stats and per-tool frequencies.
-    pub fn from_raw(raw: SessionRawStats, tool_freqs: Option<&HashMap<String, i64>>) -> Self {
+    pub(crate) fn from_raw(raw: SessionRawStats, tool_freqs: Option<&HashMap<String, i64>>) -> Self {
         let (unique_tools, entropy) = match tool_freqs {
             Some(m) if !m.is_empty() => {
                 let unique = m.values().filter(|&&v| v > 0).count();
@@ -83,7 +83,7 @@ impl SessionFeatures {
 
 /// Primary session archetype.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Archetype {
+pub(crate) enum Archetype {
     /// < 3 commands or no observable tool/timing signals.
     Unknown,
     /// Rapid-fire commands, mean gap < 2 s.
@@ -98,14 +98,14 @@ pub enum Archetype {
 
 /// Classification result for one session.
 #[derive(Debug, Clone)]
-pub struct Classification {
-    pub archetype: Archetype,
+pub(crate) struct Classification {
+    pub(crate) archetype: Archetype,
     /// True if any single gap in the session exceeded 5 minutes.
-    pub interrupted: bool,
+    pub(crate) interrupted: bool,
 }
 
 /// Classify a session from its pre-computed features.
-pub fn classify(f: &SessionFeatures) -> Classification {
+pub(crate) fn classify(f: &SessionFeatures) -> Classification {
     let interrupted = f.max_gap_ms >= INTERRUPTED_GAP_MS;
 
     let archetype = if f.cmd_count < MIN_CMDS {
@@ -138,7 +138,7 @@ pub fn classify(f: &SessionFeatures) -> Classification {
 /// - Returns `None` if there are no positive tool counts (no pipeline step data).
 /// - Returns `Some(0.0)` when only 1 distinct tool is used (maximally focused).
 /// - Normalizes `H` by `log2(ENTROPY_REF_TOOLS)` (4.0 bits) and clamps to `[0.0, 1.0]`.
-pub fn tool_entropy(freqs: &HashMap<String, i64>) -> Option<f64> {
+pub(crate) fn tool_entropy(freqs: &HashMap<String, i64>) -> Option<f64> {
     let total: f64 = freqs.values().filter(|&&f| f > 0).map(|&f| f as f64).sum();
     if total <= 0.0 {
         return None;
@@ -159,7 +159,7 @@ pub fn tool_entropy(freqs: &HashMap<String, i64>) -> Option<f64> {
 }
 
 /// Compute gap coefficient of variation from `(variance, mean)`.
-pub fn gap_cv(variance: f64, mean: f64) -> f64 {
+pub(crate) fn gap_cv(variance: f64, mean: f64) -> f64 {
     if mean <= 0.0 || variance <= 0.0 {
         0.0
     } else {
@@ -168,23 +168,23 @@ pub fn gap_cv(variance: f64, mean: f64) -> f64 {
 }
 
 /// Population baseline statistics for archetype features across a corpus of sessions.
-pub struct BaselineStats {
-    pub failure_mean: f64,
-    pub failure_sd: f64,
-    pub gap_mean: f64,
-    pub gap_sd: f64,
-    pub entropy_mean: f64,
-    pub entropy_sd: f64,
+pub(crate) struct BaselineStats {
+    pub(crate) failure_mean: f64,
+    pub(crate) failure_sd: f64,
+    pub(crate) gap_mean: f64,
+    pub(crate) gap_sd: f64,
+    pub(crate) entropy_mean: f64,
+    pub(crate) entropy_sd: f64,
 }
 
 impl BaselineStats {
-    pub fn failure_outlier(&self, v: f64) -> bool {
+    pub(crate) fn failure_outlier(&self, v: f64) -> bool {
         self.failure_sd > 0.0 && (v - self.failure_mean).abs() > 2.0 * self.failure_sd
     }
-    pub fn gap_outlier(&self, v: f64) -> bool {
+    pub(crate) fn gap_outlier(&self, v: f64) -> bool {
         self.gap_sd > 0.0 && v > 0.0 && (v - self.gap_mean).abs() > 2.0 * self.gap_sd
     }
-    pub fn entropy_outlier(&self, v: Option<f64>) -> bool {
+    pub(crate) fn entropy_outlier(&self, v: Option<f64>) -> bool {
         match v {
             Some(val) => {
                 self.entropy_sd > 0.0 && (val - self.entropy_mean).abs() > 2.0 * self.entropy_sd
@@ -196,7 +196,7 @@ impl BaselineStats {
 
 /// Compute population baseline from a slice of classified sessions.
 /// Returns `None` when fewer than 5 sessions are present.
-pub fn compute_baseline(pairs: &[(SessionFeatures, Classification)]) -> Option<BaselineStats> {
+pub(crate) fn compute_baseline(pairs: &[(SessionFeatures, Classification)]) -> Option<BaselineStats> {
     if pairs.len() < 5 {
         return None;
     }

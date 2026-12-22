@@ -119,6 +119,10 @@ class TestValidateSelectRejected:
         sql = "SELECT 1 -- '\n; DROP TABLE commands -- '"
         self._assert_blocked(sql)
 
+    def test_double_quoted_ident_comment_cannot_hide_drop(self):
+        sql = 'SELECT "col /*" FROM commands; DROP TABLE commands -- */'
+        self._assert_blocked(sql)
+
 
 class TestSafeIdent:
     @pytest.mark.parametrize("name", ["commands", "pipeline_steps", "schema_versions", "_internal", "table1"])
@@ -259,3 +263,56 @@ class TestExecuteTool:
         failed = _execute_tool(sample_db, "failed_commands", {"limit": 10})
         assert "cargo build" in failed
         assert "(1 rows)" in failed
+
+
+class TestRedTeamMCP:
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "SELECT * FROM pragma_database_list",
+            "SELECT * FROM pragma_table_info('commands')",
+            "WITH cte AS (SELECT 1) DELETE FROM commands",
+            "WITH cte AS (SELECT 1) INSERT INTO commands(timestamp_iso,exit_code,duration_ms,cwd,command) VALUES ('x',0,0,'/','y')",
+            "WITH cte AS (SELECT 1) UPDATE commands SET command='pwned'",
+            "SELECT load_extension('/tmp/evil.so')",
+            "SELECT 1 /* unclosed comment",
+            "SELECT 1; ATTACH DATABASE ':memory:' AS m",
+            "SELECT [col] FROM commands; DROP TABLE commands",
+            "SELECT `col` FROM commands; PRAGMA query_only=OFF",
+        ],
+    )
+    def test_redteam_sql_bypasses_blocked(self, sample_db: Path, sql: str):
+        assert _validate_select(sql) is not None, f"Should be rejected: {sql}"
+        out = _execute_tool(sample_db, "query", {"sql": sql})
+        assert out.startswith("ERROR:")
+
+    def test_redteam_recursive_cte_dos_aborted(self, sample_db: Path):
+        dos_sql = (
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt) "
+            "SELECT count(*) FROM cnt"
+        )
+        out = _execute_tool(sample_db, "query", {"sql": dos_sql})
+        assert out.startswith("SQL ERROR:")
+
+    @pytest.mark.parametrize(
+        "raw,secret",
+        [
+            ("curl --token supersecret123 https://api.x", "supersecret123"),
+            ("curl --api-key=supersecret123 https://api.x", "supersecret123"),
+            ("PASSWORD=hunter2 ./app", "hunter2"),
+            ("SECRET=topsecret ./app", "topsecret"),
+            ("TOKEN=tok12345 ./app", "tok12345"),
+            ("API_KEY=key12345 ./app", "key12345"),
+            ("psql postgres://user:pass1@host/db?password=pass2", "pass2"),
+            ("curl -uadmin:hunter2 https://api.x", "hunter2"),
+            ("sudo -u root mysql -p hunter2", "hunter2"),
+        ],
+    )
+    def test_redteam_scrub_cell_catches_legacy_secrets(self, raw: str, secret: str):
+        scrubbed = _scrub_cell(raw)
+        assert secret not in scrubbed, f"Leaked {secret!r} in {scrubbed!r}"
+        assert "<REDACTED>" in scrubbed
+
+    def test_redteam_scrub_cell_preserves_pwd_env(self):
+        assert _scrub_cell("PWD=/tmp/work cargo test") == "PWD=/tmp/work cargo test"
+        assert _scrub_cell("OLDPWD=/tmp ls") == "OLDPWD=/tmp ls"

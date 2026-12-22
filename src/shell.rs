@@ -10,7 +10,7 @@
 //! - Re-source idempotency guard (`_TAPEWORM_LOADED`)
 //! - Portable zero-fork timestamps via `$EPOCHREALTIME` (with `date +%s` fallback)
 
-pub fn zsh_snippet(auto_embed: bool) -> String {
+pub(crate) fn zsh_snippet(auto_embed: bool) -> String {
     let embed_flag = if auto_embed {
         " \\\n                --embed"
     } else {
@@ -99,7 +99,7 @@ fi
     )
 }
 
-pub fn bash_snippet(auto_embed: bool) -> String {
+pub(crate) fn bash_snippet(auto_embed: bool) -> String {
     let embed_flag = if auto_embed {
         " \\\n                        --embed"
     } else {

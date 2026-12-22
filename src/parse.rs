@@ -2,22 +2,22 @@
 
 /// A single step within a pipeline (one side of a `|`, `|&`, `&&`, `||`, `;`, or `&`).
 #[derive(Debug, Clone)]
-pub struct PipelineStep {
-    pub index: usize,
+pub(crate) struct PipelineStep {
+    pub(crate) index: usize,
     /// The extracted tool name (argv[0], basename, wrappers and shell keywords stripped).
-    pub tool: String,
+    pub(crate) tool: String,
     /// The raw text of this step, trimmed.
-    pub raw: String,
+    pub(crate) raw: String,
     /// The operator that follows this step: `|`, `&&`, `||`, `;`, `&`, or `""` for the last step.
-    pub connector: String,
+    pub(crate) connector: String,
 }
 
 /// Split a shell command string into pipeline steps.
 ///
-/// Splits on `|`, `|&`, `&&`, `||`, `;`, and bare `&` (background job, not `&>` / `>&`)
-/// at the top level only — respects single quotes, double quotes, backslash escapes,
-/// backticks, `(` `)` subshell groupings, and `$(...)` expansions.
-pub fn parse_pipeline(cmd: &str) -> Vec<PipelineStep> {
+/// Splits on `|`, `|&`, `&&`, `||`, `;`, unquoted newlines, and bare `&` (background job,
+/// not `&>` / `>&`) at the top level only — respects single quotes, double quotes,
+/// backslash escapes, backticks, `(` `)` subshell groupings, and `$(...)` expansions.
+pub(crate) fn parse_pipeline(cmd: &str) -> Vec<PipelineStep> {
     let mut steps: Vec<(String, String)> = Vec::new(); // (raw, connector)
     let mut current = String::new();
     let mut chars = cmd.chars().peekable();
@@ -113,7 +113,10 @@ pub fn parse_pipeline(cmd: &str) -> Vec<PipelineStep> {
                 }
             }
 
-            ';' if top_level => {
+            ';' | '\n' | '\r' if top_level => {
+                if c == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
                 flush(&mut steps, &current, ";");
                 current.clear();
             }
@@ -275,7 +278,7 @@ fn is_invalid_tool_name(tok: &str) -> bool {
         || tok.chars().any(|c| {
             matches!(
                 c,
-                '(' | ')' | '{' | '}' | '$' | '"' | '\'' | '`' | '<' | '>' | ',' | ';' | '='
+                '(' | ')' | '{' | '}' | '$' | '"' | '\'' | '`' | '<' | '>' | ',' | ';' | '=' | '&'
             )
         })
 }
@@ -287,7 +290,7 @@ fn is_invalid_tool_name(tok: &str) -> bool {
 /// flags/positional args, leading subshell parens, and path prefixes.
 /// Rejects shell function definitions (`foo(){`) and pasted code tokens containing
 /// metacharacters (`(){}$"'`<>`, `+=`, `,`).
-pub fn extract_tool(step: &str) -> String {
+pub(crate) fn extract_tool(step: &str) -> String {
     let mut active_wrapper: Option<&'static WrapperSpec> = None;
     let mut remaining_positional: usize = 0;
     let mut skip_flag_arg = false;
@@ -349,11 +352,21 @@ pub fn extract_tool(step: &str) -> String {
 
         seen_non_keyword = true;
 
-        // Strip trailing `)` only if raw_tok started with `(` (single-word subshell `(ls)`)
-        let cleaned = if raw_tok.starts_with('(') {
+        // Strip trailing `)` only if raw_tok started with `(` (single-word subshell `(ls)`).
+        // Also strip leading backslash alias-bypass (`\mysql`) and matching outer quotes (`"mysql"`).
+        let unclosed_subshell = if raw_tok.starts_with('(') {
             tok.trim_end_matches(')')
         } else {
             tok
+        };
+        let unescaped = unclosed_subshell.trim_start_matches('\\');
+        let cleaned = if unescaped.len() >= 2
+            && ((unescaped.starts_with('"') && unescaped.ends_with('"'))
+                || (unescaped.starts_with('\'') && unescaped.ends_with('\'')))
+        {
+            &unescaped[1..unescaped.len() - 1]
+        } else {
+            unescaped
         };
 
         // Reject pasted code / array assignments / metacharacter junk (N6)
@@ -593,5 +606,26 @@ mod tests {
         }
         // Valid subshell grouping still works
         assert_eq!(extract_tool("(ls)"), "ls");
+    }
+
+    #[test]
+    fn multiline_and_process_substitution_parsing() {
+        // Unquoted newline separates commands like `;`
+        assert_eq!(tools("echo hello\ncurl https://example.com"), vec!["echo", "curl"]);
+        assert_eq!(connectors("echo hello\ncurl https://example.com"), vec![";", ""]);
+        // Line continuation after pipe stays a single pipe connector
+        assert_eq!(tools("echo hello |\ngrep hello"), vec!["echo", "grep"]);
+        assert_eq!(connectors("echo hello |\ngrep hello"), vec!["|", ""]);
+        // Escaped line continuation stays one step
+        assert_eq!(tools("curl \\\n  --silent https://example.com"), vec!["curl"]);
+        // Process substitution internal pipes are not split at top level
+        assert_eq!(
+            tools("diff <(sort a | uniq) <(sort b | uniq)"),
+            vec!["diff"]
+        );
+        // Nested command substitutions stay one step
+        assert_eq!(tools("echo $(printf '%s' $(date | tr ' ' '_'))"), vec!["echo"]);
+        // Multibyte UTF-8 arguments
+        assert_eq!(tools("echo 日本語 🚀 | grep 日本語"), vec!["echo", "grep"]);
     }
 }

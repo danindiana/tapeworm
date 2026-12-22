@@ -2,51 +2,51 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CommandRecord {
-    pub id: Option<i64>,
-    pub timestamp_unix: i64,
+pub(crate) struct CommandRecord {
+    pub(crate) id: Option<i64>,
+    pub(crate) timestamp_unix: i64,
     /// Millisecond-precision command start time (captured synchronously in the shell
     /// hook when available) so sub-second bursts preserve exact execution order.
-    pub timestamp_ms: i64,
-    pub timestamp_iso: String,
-    pub command: String,
-    pub cwd: String,
-    pub exit_code: i64,
-    pub duration_ms: i64,
+    pub(crate) timestamp_ms: i64,
+    pub(crate) timestamp_iso: String,
+    pub(crate) command: String,
+    pub(crate) cwd: String,
+    pub(crate) exit_code: i64,
+    pub(crate) duration_ms: i64,
     /// Milliseconds elapsed between the end of the previous command and the
     /// start of this one (idle + think time). 0 for the first command in a
     /// session or when the shell hook doesn't supply the value.
-    pub gap_ms: i64,
-    pub shell: String,
-    pub user: String,
-    pub hostname: String,
-    pub session_id: String,
+    pub(crate) gap_ms: i64,
+    pub(crate) shell: String,
+    pub(crate) user: String,
+    pub(crate) hostname: String,
+    pub(crate) session_id: String,
 }
 
 /// Metadata captured alongside a recorded command execution.
 #[derive(Debug, Clone)]
-pub struct RecordInput {
-    pub command: String,
-    pub cwd: String,
-    pub exit_code: i64,
-    pub duration_ms: i64,
-    pub gap_ms: i64,
+pub(crate) struct RecordInput {
+    pub(crate) command: String,
+    pub(crate) cwd: String,
+    pub(crate) exit_code: i64,
+    pub(crate) duration_ms: i64,
+    pub(crate) gap_ms: i64,
     /// Optional command start epoch in milliseconds (from shell hook `--started-at`).
-    pub started_at_ms: Option<i64>,
-    pub shell: String,
-    pub user: String,
-    pub hostname: String,
-    pub session_id: String,
+    pub(crate) started_at_ms: Option<i64>,
+    pub(crate) shell: String,
+    pub(crate) user: String,
+    pub(crate) hostname: String,
+    pub(crate) session_id: String,
 }
 
 impl CommandRecord {
-    pub fn from_input(input: RecordInput) -> Self {
+    pub(crate) fn from_input(input: RecordInput) -> Self {
         let now = Utc::now();
         let (timestamp_ms, timestamp_unix, timestamp_iso) = match input.started_at_ms {
-            Some(ms) if ms > 0 => {
-                let dt = DateTime::from_timestamp_millis(ms).unwrap_or(now);
-                (ms, ms / 1000, dt.to_rfc3339())
-            }
+            Some(ms) if ms > 0 => match DateTime::from_timestamp_millis(ms) {
+                Some(dt) => (ms, ms / 1000, dt.to_rfc3339()),
+                None => (now.timestamp_millis(), now.timestamp(), now.to_rfc3339()),
+            },
             _ => (now.timestamp_millis(), now.timestamp(), now.to_rfc3339()),
         };
         Self {

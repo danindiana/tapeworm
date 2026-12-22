@@ -5,7 +5,7 @@ use anyhow::{anyhow, Result};
 use chrono::{Local, TimeZone, Timelike};
 
 /// Parse a duration string like "30s", "30m", "2h", "1d", "1w" into a number of seconds.
-pub fn parse_duration_secs(s: &str) -> Result<i64> {
+pub(crate) fn parse_duration_secs(s: &str) -> Result<i64> {
     let s = s.trim();
     if s.is_empty() {
         return Err(anyhow!("empty duration string"));
@@ -34,14 +34,14 @@ pub fn parse_duration_secs(s: &str) -> Result<i64> {
 }
 
 /// Convert "since N units ago" to a unix timestamp lower bound.
-pub fn since_unix(duration_str: &str) -> Result<i64> {
+pub(crate) fn since_unix(duration_str: &str) -> Result<i64> {
     let secs = parse_duration_secs(duration_str)?;
     Ok(chrono::Utc::now().timestamp().saturating_sub(secs))
 }
 
 /// Unix timestamp for the start of today in local time.
 /// Handles DST transitions at midnight without panicking.
-pub fn today_start_unix() -> i64 {
+pub(crate) fn today_start_unix() -> i64 {
     let now = Local::now();
     let naive_midnight = now
         .date_naive()

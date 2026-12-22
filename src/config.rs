@@ -8,48 +8,48 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Config {
+pub(crate) struct Config {
     #[serde(default)]
-    pub ollama: OllamaConfig,
+    pub(crate) ollama: OllamaConfig,
     #[serde(default)]
-    pub display: DisplayConfig,
+    pub(crate) display: DisplayConfig,
     #[serde(default)]
-    pub privacy: PrivacyConfig,
+    pub(crate) privacy: PrivacyConfig,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct OllamaConfig {
+pub(crate) struct OllamaConfig {
     #[serde(default = "default_ollama_url")]
-    pub url: String,
+    pub(crate) url: String,
     #[serde(default = "default_ollama_model")]
-    pub model: String,
+    pub(crate) model: String,
     /// Embed each command inline during `record` (requires Ollama to be reachable).
     #[serde(default)]
-    pub auto_embed: bool,
+    pub(crate) auto_embed: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct DisplayConfig {
+pub(crate) struct DisplayConfig {
     #[serde(default = "default_log_limit")]
-    pub log_limit: usize,
+    pub(crate) log_limit: usize,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PrivacyConfig {
+pub(crate) struct PrivacyConfig {
     /// Directory prefixes whose commands are never recorded (supports leading `~/`).
     #[serde(default)]
-    pub exclude_paths: Vec<String>,
+    pub(crate) exclude_paths: Vec<String>,
     /// Case-sensitive substrings: commands containing any of these are never recorded.
     #[serde(default)]
-    pub exclude_patterns: Vec<String>,
+    pub(crate) exclude_patterns: Vec<String>,
 }
 
 impl PrivacyConfig {
     /// Returns true if a command run in `cwd` should be skipped based on privacy rules.
-    pub fn should_exclude(&self, cmd: &str, cwd: &str) -> bool {
+    pub(crate) fn should_exclude(&self, cmd: &str, cwd: &str) -> bool {
         let home = dirs::home_dir()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
@@ -114,7 +114,7 @@ impl Default for DisplayConfig {
     }
 }
 
-pub fn config_path() -> PathBuf {
+pub(crate) fn config_path() -> PathBuf {
     let mut p = dirs::config_local_dir().unwrap_or_else(|| {
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
         PathBuf::from(home).join(".config")
@@ -125,7 +125,7 @@ pub fn config_path() -> PathBuf {
 }
 
 /// Load config from disk. Missing file → default config (never an error).
-pub fn load() -> Config {
+pub(crate) fn load() -> Config {
     let path = config_path();
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Config::default();
@@ -145,16 +145,16 @@ pub fn load() -> Config {
 
 /// Severity of a validation issue.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Severity {
+pub(crate) enum Severity {
     Error,
     Warning,
 }
 
 /// A single validation issue with its severity and message.
 #[derive(Debug, Clone)]
-pub struct Issue {
-    pub severity: Severity,
-    pub message: String,
+pub(crate) struct Issue {
+    pub(crate) severity: Severity,
+    pub(crate) message: String,
 }
 
 impl Issue {
@@ -174,7 +174,7 @@ impl Issue {
 
 /// Validate a loaded config and return any issues found.
 /// An empty Vec means the config is fully valid.
-pub fn validate(cfg: &Config) -> Vec<Issue> {
+pub(crate) fn validate(cfg: &Config) -> Vec<Issue> {
     let mut issues: Vec<Issue> = Vec::new();
 
     // ollama.url must look like an HTTP URL
@@ -228,7 +228,7 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
 }
 
 /// Write a default config file if none exists. Returns the path.
-pub fn init_default() -> Result<PathBuf> {
+pub(crate) fn init_default() -> Result<PathBuf> {
     let path = config_path();
     if path.exists() {
         return Ok(path);
